@@ -7,7 +7,8 @@ void main() {
   testWidgets('SolunarDesk home screen renders localized chrome',
       (WidgetTester tester) async {
     await tester.pumpWidget(const ProviderScope(child: SolunarDeskApp()));
-    expect(find.text('SolunarDesk'), findsOneWidget);
     expect(find.text('远程控制'), findsOneWidget);
+    expect(find.text('最近连接'), findsOneWidget);
+    expect(find.text('收藏设备'), findsOneWidget);
   });
 }

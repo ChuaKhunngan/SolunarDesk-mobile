@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +9,7 @@ import '../../core/bridge/mobile_core_bridge.dart';
 import '../../core/bridge/video_surface_bridge.dart';
 import '../../core/l10n/app_strings.dart';
 import '../../core/models/viewer_models.dart';
+import '../../core/theme/solunar_brand_mark.dart';
 import 'widgets/floating_session_dock.dart';
 import 'widgets/modifier_key_bar.dart';
 import 'widgets/touch_control_surface.dart';
@@ -41,6 +43,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   bool _editOverlay = false;
   bool _showModifierBar = false;
   bool _muted = false;
+  bool _isLandscape = true;
 
   int? _textureId;
   String _surfaceMimeType = 'video/hevc';
@@ -50,6 +53,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   bool _surfaceBusy = false;
 
   Offset _cursorNorm = const Offset(0.5, 0.5);
+  final ValueNotifier<double> _zoomNotifier = ValueNotifier<double>(1.0);
   SessionTelemetry? _telemetry;
   Timer? _telemetryTimer;
   Timer? _videoPumpTimer;
@@ -58,6 +62,8 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   void initState() {
     super.initState();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    _applyOrientation(landscape: true);
+
     final settings = ref.read(viewerSettingsProvider);
     _scene = widget.initialScene;
     _touchMode = settings.touchMode;
@@ -80,6 +86,20 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
       const Duration(milliseconds: 4),
       (_) => _pumpVideoFrames(),
     );
+  }
+
+  void _applyOrientation({required bool landscape}) {
+    _isLandscape = landscape;
+    if (landscape) {
+      SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+    } else {
+      SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.portraitUp,
+      ]);
+    }
   }
 
   Future<void> _initVideoSurface({
@@ -149,6 +169,8 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   @override
   void dispose() {
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+    _zoomNotifier.dispose();
     _videoPumpTimer?.cancel();
     _telemetryTimer?.cancel();
     if (_textureId != null) {
@@ -210,14 +232,17 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
     final settings = ref.watch(viewerSettingsProvider);
     final s = AppStringsScope.of(context);
     final t = _telemetry;
+    final contentAr = _surfaceWidth / (_surfaceHeight > 0 ? _surfaceHeight : 1);
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0F0E13),
+      backgroundColor: const Color(0xFF0A0D14),
       body: Stack(
         children: [
           TouchControlSurface(
             mode: _touchMode,
             cursorNorm: _cursorNorm,
+            contentAspectRatio: contentAr,
+            zoomNotifier: _zoomNotifier,
             onCursorChanged: (next) => setState(() => _cursorNorm = next),
             onPointerAction: ({
               required double normX,
@@ -236,8 +261,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
             child: _textureId != null && _receivedVideo
                 ? Center(
                     child: AspectRatio(
-                      aspectRatio: _surfaceWidth /
-                          (_surfaceHeight > 0 ? _surfaceHeight : 1),
+                      aspectRatio: contentAr,
                       child: Texture(textureId: _textureId!),
                     ),
                   )
@@ -246,37 +270,39 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
                       gradient: RadialGradient(
                         center: Alignment.center,
                         radius: 1.15,
-                        colors: [Color(0xFF1D1830), Color(0xFF0F0E13)],
+                        colors: [Color(0xFF151C2F), Color(0xFF0A0D14)],
                       ),
                     ),
                     child: Center(
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(
-                            t != null && t.lastError.isNotEmpty
-                                ? Icons.error_outline_rounded
-                                : Icons.cast_connected_rounded,
-                            size: 46,
-                            color: t != null && t.lastError.isNotEmpty
-                                ? const Color(0xFFFF6B6B)
-                                : const Color(0xFF8E75FF),
-                          ),
-                          const SizedBox(height: 10),
+                          if (t != null && t.lastError.isNotEmpty)
+                            const Icon(
+                              Icons.error_outline_rounded,
+                              size: 46,
+                              color: Color(0xFFFF7575),
+                            )
+                          else
+                            const SolunarBrandMark(size: 52),
+                          const SizedBox(height: 14),
                           Text(
                             widget.target,
                             style: const TextStyle(
-                              color: Color(0xFFF2F0FA),
+                              color: Color(0xFFF3F6FC),
                               fontSize: 18,
                               fontWeight: FontWeight.w700,
+                              letterSpacing: 0.6,
+                              fontFeatures: [FontFeature.tabularFigures()],
                             ),
                           ),
                           const SizedBox(height: 6),
                           Text(
                             _phaseText(s, t),
                             style: const TextStyle(
-                              color: Color(0xFFA9A4BC),
+                              color: Color(0xFF8E9AB5),
                               fontSize: 12,
+                              fontWeight: FontWeight.w500,
                             ),
                           ),
                         ],
@@ -318,75 +344,117 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
               left: 14,
               top: 14,
               child: SafeArea(
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: const Color(0xCC1A1822),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: const Color(0xFF332F42)),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF1B3123),
-                          borderRadius: BorderRadius.circular(5),
-                        ),
-                        child: Text(
-                          t.secured
-                              ? '${t.transportLabel} · ${s.t('e2ee_badge')}'
-                              : t.transportLabel,
-                          style: const TextStyle(
-                            color: Color(0xFF5FD378),
-                            fontSize: 10,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
                       ),
-                      const SizedBox(width: 8),
-                      Text(
-                        '${t.rttMs.toStringAsFixed(0)} ms  ·  '
-                        '${t.fps.toStringAsFixed(0)} fps  ·  '
-                        '${t.bitrateMbps.toStringAsFixed(1)} Mbps',
-                        style: const TextStyle(
-                          color: Color(0xFFF2F0FA),
-                          fontSize: 11,
-                          fontFeatures: [FontFeature.tabularFigures()],
-                        ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xC8111622),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xFF26314A)),
                       ),
-                      if (t.displayCount > 1) ...[
-                        const SizedBox(width: 8),
-                        GestureDetector(
-                          onTap: _cycleDisplay,
-                          child: Container(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 6,
                               vertical: 2,
                             ),
                             decoration: BoxDecoration(
-                              color: const Color(0xFF2B2444),
+                              color: const Color(0xFF0D261F),
                               borderRadius: BorderRadius.circular(5),
+                              border:
+                                  Border.all(color: const Color(0xFF1B4D3B)),
                             ),
                             child: Text(
-                              '${s.t('display_label')} ${t.currentDisplay + 1}/${t.displayCount}',
+                              t.secured
+                                  ? '${t.transportLabel} · ${s.t('e2ee_badge')}'
+                                  : t.transportLabel,
                               style: const TextStyle(
-                                color: Color(0xFFC8BEFF),
+                                color: Color(0xFF34D399),
                                 fontSize: 10,
                                 fontWeight: FontWeight.w700,
                               ),
                             ),
                           ),
-                        ),
-                      ],
-                    ],
+                          const SizedBox(width: 8),
+                          Text(
+                            '${t.rttMs.toStringAsFixed(0)} ms · '
+                            '${t.fps.toStringAsFixed(0)} fps · '
+                            '${t.bitrateMbps.toStringAsFixed(1)} Mbps',
+                            style: const TextStyle(
+                              color: Color(0xFFF3F6FC),
+                              fontSize: 11,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                          if (t.displayCount > 1) ...[
+                            const SizedBox(width: 8),
+                            GestureDetector(
+                              onTap: _cycleDisplay,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF1D2240),
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(
+                                    color: const Color(0xFF6E6BFF)
+                                        .withValues(alpha: 0.4),
+                                  ),
+                                ),
+                                child: Text(
+                                  '${s.t('display_label')} ${t.currentDisplay + 1}/${t.displayCount}',
+                                  style: const TextStyle(
+                                    color: Color(0xFFD5D4FF),
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                          ValueListenableBuilder<double>(
+                            valueListenable: _zoomNotifier,
+                            builder: (_, zoom, __) {
+                              if (zoom <= 1.03) return const SizedBox.shrink();
+                              return Padding(
+                                padding: const EdgeInsets.only(left: 8),
+                                child: GestureDetector(
+                                  onTap: () => _zoomNotifier.value = 1.0,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF1D2240),
+                                      borderRadius: BorderRadius.circular(5),
+                                    ),
+                                    child: Text(
+                                      '${zoom.toStringAsFixed(1)}×',
+                                      style: const TextStyle(
+                                        color: Color(0xFF8582FF),
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -416,6 +484,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
             showModifierBar: _showModifierBar,
             showHud: _showHud,
             muted: _muted,
+            isLandscape: _isLandscape,
             onSceneChanged: _changeScene,
             onTouchModeChanged: (m) => setState(() => _touchMode = m),
             onOverlayPresetChanged: (p) => setState(() {
@@ -436,6 +505,8 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
                 setState(() => _showModifierBar = !_showModifierBar),
             onToggleHud: () => setState(() => _showHud = !_showHud),
             onToggleMute: () => setState(() => _muted = !_muted),
+            onToggleOrientation: () =>
+                setState(() => _applyOrientation(landscape: !_isLandscape)),
             onDisconnect: () => Navigator.of(context).pop(),
           ),
 

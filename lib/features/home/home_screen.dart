@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/bridge/mobile_core_bridge.dart';
 import '../../core/l10n/app_strings.dart';
 import '../../core/models/viewer_models.dart';
+import '../../core/theme/solunar_brand_mark.dart';
 import '../../core/theme/solunar_palette.dart';
 import '../session/remote_session_screen.dart';
 
@@ -19,12 +20,128 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   final TextEditingController _passwordController = TextEditingController();
   bool _directIpOnly = false;
   bool _obscurePassword = true;
+  int _listTab = 0; // 0 = Recent, 1 = Favorites
 
   @override
   void dispose() {
     _targetController.dispose();
     _passwordController.dispose();
     super.dispose();
+  }
+
+  Future<void> _showSceneSheet() async {
+    final s = AppStringsScope.of(context);
+    final p = SolunarPalette.of(context);
+    final current = ref.read(viewerSettingsProvider).defaultScene;
+
+    final picked = await showModalBottomSheet<ScenePolicy>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: p.borderStrong,
+                    borderRadius: BorderRadius.circular(99),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                s.t('default_scene'),
+                style: TextStyle(
+                  color: p.text,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 12),
+              for (final policy in ScenePolicy.values)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: () => Navigator.of(ctx).pop(policy),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 12,
+                      ),
+                      decoration: BoxDecoration(
+                        color: policy == current
+                            ? p.primarySoft
+                            : p.surfaceElevated,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: policy == current ? p.primary : p.border,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            policy == ScenePolicy.gamingLowLatency
+                                ? Icons.sports_esports_rounded
+                                : policy == ScenePolicy.editing444
+                                    ? Icons.palette_outlined
+                                    : policy == ScenePolicy.officeEco
+                                        ? Icons.eco_outlined
+                                        : Icons.bolt_rounded,
+                            size: 20,
+                            color: policy == current ? p.accent : p.muted,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  s.t(policy.l10nKey),
+                                  style: TextStyle(
+                                    color: p.text,
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  policy.spec,
+                                  style: TextStyle(
+                                    color: p.muted,
+                                    fontSize: 11,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (policy == current)
+                            Icon(
+                              Icons.check_circle_rounded,
+                              color: p.primary,
+                              size: 20,
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked != null) {
+      ref.read(viewerSettingsProvider.notifier).setDefaultScene(picked);
+    }
   }
 
   Future<void> _promptPasswordAndLaunch(HostEndpoint host) async {
@@ -42,7 +159,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           onSubmitted: (v) => Navigator.of(ctx).pop(v),
           decoration: InputDecoration(
             hintText: s.t('password_hint'),
-            prefixIcon: const Icon(Icons.lock_outline_rounded),
+            prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
           ),
         ),
         actions: [
@@ -96,178 +213,501 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final hosts = ref.watch(hostListProvider);
     final settings = ref.watch(viewerSettingsProvider);
     final favorites = hosts.where((h) => h.isFavorite).toList();
+    final displayed = _listTab == 0 ? hosts : favorites;
     final nativeLoaded = MobileCoreBridge.instance.isNativeLoaded;
     final p = SolunarPalette.of(context);
     final s = AppStringsScope.of(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(
-          s.t('brand'),
-          style: const TextStyle(fontWeight: FontWeight.w800),
-        ),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.only(right: 16),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-              decoration: BoxDecoration(
-                color: nativeLoaded ? p.okBg : p.primarySoft,
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
+        titleSpacing: 16,
+        title: Row(
+          children: [
+            const SolunarBrandMark(size: 28),
+            const SizedBox(width: 10),
+            RichText(
+              text: TextSpan(
+                style: TextStyle(
+                  fontSize: 18,
+                  letterSpacing: -0.3,
+                  color: p.text,
+                ),
                 children: [
-                  Icon(
-                    Icons.bolt_rounded,
-                    size: 14,
-                    color: nativeLoaded ? p.ok : p.onPrimarySoft,
+                  const TextSpan(
+                    text: 'Solunar',
+                    style: TextStyle(fontWeight: FontWeight.w800),
                   ),
-                  const SizedBox(width: 4),
-                  Text(
-                    nativeLoaded ? s.t('core_native') : s.t('core_mock'),
+                  TextSpan(
+                    text: 'Desk',
                     style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      color: nativeLoaded ? p.ok : p.onPrimarySoft,
+                      fontWeight: FontWeight.w500,
+                      color: p.muted,
                     ),
                   ),
                 ],
               ),
             ),
-          ),
-        ],
-      ),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-        children: [
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    s.t('connect_title'),
-                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _targetController,
-                    textInputAction: TextInputAction.next,
-                    decoration: InputDecoration(
-                      hintText: s.t('connect_hint'),
-                      prefixIcon: const Icon(Icons.desktop_windows_outlined),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: _passwordController,
-                    obscureText: _obscurePassword,
-                    textInputAction: TextInputAction.go,
-                    onSubmitted: (_) => _launchSession(
-                      _targetController.text,
-                      password: _passwordController.text,
-                      directIpOnly: _directIpOnly,
-                    ),
-                    decoration: InputDecoration(
-                      hintText: s.t('password_hint'),
-                      prefixIcon: const Icon(Icons.lock_outline_rounded),
-                      suffixIcon: IconButton(
-                        icon: Icon(
-                          _obscurePassword
-                              ? Icons.visibility_outlined
-                              : Icons.visibility_off_outlined,
-                          size: 20,
-                        ),
-                        onPressed: () => setState(
-                          () => _obscurePassword = !_obscurePassword,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      FilterChip(
-                        label: Text(s.t('direct_ip')),
-                        selected: _directIpOnly,
-                        onSelected: (v) => setState(() => _directIpOnly = v),
-                      ),
-                      const SizedBox(width: 8),
-                      Chip(
-                        label: Text(s.t(settings.defaultScene.l10nKey)),
-                        visualDensity: VisualDensity.compact,
-                      ),
-                      const Spacer(),
-                      FilledButton.icon(
-                        onPressed: () => _launchSession(
-                          _targetController.text,
-                          password: _passwordController.text,
-                          directIpOnly: _directIpOnly,
-                        ),
-                        icon: const Icon(Icons.play_arrow_rounded),
-                        label: Text(s.t('connect_action')),
+          ],
+        ),
+        actions: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: nativeLoaded ? p.okBg : p.primarySoft,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: nativeLoaded ? p.okBorder : p.borderStrong,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 7,
+                  height: 7,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: nativeLoaded ? p.ok : p.accent,
+                    boxShadow: [
+                      BoxShadow(
+                        color: (nativeLoaded ? p.ok : p.accent)
+                            .withValues(alpha: 0.7),
+                        blurRadius: 6,
                       ),
                     ],
                   ),
-                ],
-              ),
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  nativeLoaded ? s.t('core_native') : s.t('core_mock'),
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: nativeLoaded ? p.ok : p.onPrimarySoft,
+                  ),
+                ),
+              ],
             ),
           ),
-          if (favorites.isNotEmpty) ...[
-            const SizedBox(height: 20),
-            _SectionHeader(title: s.t('favorites'), count: favorites.length),
-            const SizedBox(height: 8),
-            for (final host in favorites)
+          const SizedBox(width: 6),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            icon: Icon(
+              isDark ? Icons.dark_mode_outlined : Icons.light_mode_outlined,
+              size: 20,
+              color: p.muted,
+            ),
+            onPressed: () {
+              ref.read(viewerSettingsProvider.notifier).setThemeMode(
+                    isDark ? ThemeMode.light : ThemeMode.dark,
+                  );
+            },
+          ),
+          const SizedBox(width: 8),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 28),
+        children: [
+          // Hero Connect Card with Desktop Obsidian + Indigo Ambient Sheen
+          Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(20),
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: isDark
+                    ? const [Color(0xFF151C2D), Color(0xFF101521)]
+                    : [p.surface, p.surface],
+              ),
+              border: Border.all(color: p.border),
+              boxShadow: isDark
+                  ? [
+                      BoxShadow(
+                        color: p.primary.withValues(alpha: 0.08),
+                        blurRadius: 28,
+                        offset: const Offset(0, 10),
+                      ),
+                    ]
+                  : null,
+            ),
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      s.t('connect_title'),
+                      style: TextStyle(
+                        color: p.text,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const Spacer(),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: _showSceneSheet,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: p.surfaceElevated,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: p.border),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.bolt_rounded,
+                              size: 13,
+                              color: p.accent,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              s.t(settings.defaultScene.l10nKey),
+                              style: TextStyle(
+                                color: p.text,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            Icon(
+                              Icons.keyboard_arrow_down_rounded,
+                              size: 14,
+                              color: p.muted,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: _targetController,
+                  textInputAction: TextInputAction.next,
+                  style: TextStyle(
+                    color: p.text,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.6,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                  decoration: InputDecoration(
+                    hintText: s.t('connect_hint'),
+                    prefixIcon: Icon(
+                      Icons.desktop_windows_rounded,
+                      size: 20,
+                      color: p.muted,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _passwordController,
+                  obscureText: _obscurePassword,
+                  textInputAction: TextInputAction.go,
+                  style: TextStyle(
+                    color: p.text,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w500,
+                  ),
+                  onSubmitted: (_) => _launchSession(
+                    _targetController.text,
+                    password: _passwordController.text,
+                    directIpOnly: _directIpOnly,
+                  ),
+                  decoration: InputDecoration(
+                    hintText: s.t('password_hint'),
+                    prefixIcon: Icon(
+                      Icons.lock_outline_rounded,
+                      size: 20,
+                      color: p.muted,
+                    ),
+                    suffixIcon: IconButton(
+                      icon: Icon(
+                        _obscurePassword
+                            ? Icons.visibility_outlined
+                            : Icons.visibility_off_outlined,
+                        size: 19,
+                        color: p.muted,
+                      ),
+                      onPressed: () => setState(
+                        () => _obscurePassword = !_obscurePassword,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    _PillToggle(
+                      label: s.t('direct_ip'),
+                      icon: Icons.lan_outlined,
+                      selected: _directIpOnly,
+                      onTap: () =>
+                          setState(() => _directIpOnly = !_directIpOnly),
+                    ),
+                    const Spacer(),
+                    _GlowConnectButton(
+                      label: s.t('connect_action'),
+                      onTap: () => _launchSession(
+                        _targetController.text,
+                        password: _passwordController.text,
+                        directIpOnly: _directIpOnly,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 20),
+
+          // Desktop-matched Segmented Tabs: Recent | Favorites
+          Container(
+            padding: const EdgeInsets.all(4),
+            decoration: BoxDecoration(
+              color: p.surface,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: p.border),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: _SegmentTab(
+                    label: s.t('recent'),
+                    count: hosts.length,
+                    active: _listTab == 0,
+                    onTap: () => setState(() => _listTab = 0),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Expanded(
+                  child: _SegmentTab(
+                    label: s.t('favorites'),
+                    count: favorites.length,
+                    active: _listTab == 1,
+                    onTap: () => setState(() => _listTab = 1),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+
+          if (displayed.isEmpty)
+            Container(
+              padding: const EdgeInsets.symmetric(vertical: 36, horizontal: 20),
+              decoration: BoxDecoration(
+                color: p.surface,
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(color: p.border),
+              ),
+              child: Column(
+                children: [
+                  Icon(Icons.desktop_windows_outlined,
+                      size: 32, color: p.placeholder),
+                  const SizedBox(height: 10),
+                  Text(
+                    _listTab == 0
+                        ? s.t('empty_recent')
+                        : s.t('empty_favorites'),
+                    style: TextStyle(
+                      color: p.muted,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else
+            for (final host in displayed)
               _HostCard(
                 host: host,
                 onConnect: () => _promptPasswordAndLaunch(host),
                 onToggleFavorite: () =>
                     ref.read(hostListProvider.notifier).toggleFavorite(host.id),
               ),
-          ],
-          const SizedBox(height: 20),
-          _SectionHeader(title: s.t('recent'), count: hosts.length),
-          const SizedBox(height: 8),
-          for (final host in hosts)
-            _HostCard(
-              host: host,
-              onConnect: () => _promptPasswordAndLaunch(host),
-              onToggleFavorite: () =>
-                  ref.read(hostListProvider.notifier).toggleFavorite(host.id),
-            ),
         ],
       ),
     );
   }
 }
 
-class _SectionHeader extends StatelessWidget {
-  const _SectionHeader({required this.title, required this.count});
+class _GlowConnectButton extends StatelessWidget {
+  const _GlowConnectButton({required this.label, required this.onTap});
 
-  final String title;
-  final int count;
+  final String label;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final p = SolunarPalette.of(context);
-    return Row(
-      children: [
-        Text(
-          title,
-          style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                fontWeight: FontWeight.w700,
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: [p.primary, p.primaryEnd],
+        ),
+        borderRadius: BorderRadius.circular(12),
+        boxShadow: [
+          BoxShadow(
+            color: p.primary.withValues(alpha: 0.40),
+            blurRadius: 16,
+            offset: const Offset(0, 5),
+          ),
+        ],
+      ),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 11),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.add_rounded, color: Colors.white, size: 18),
+                const SizedBox(width: 6),
+                Text(
+                  label,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PillToggle extends StatelessWidget {
+  const _PillToggle({
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final IconData icon;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = SolunarPalette.of(context);
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+        decoration: BoxDecoration(
+          color: selected ? p.primarySoft : p.surfaceElevated,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: selected ? p.primary : p.border,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 15,
+              color: selected ? p.accent : p.muted,
+            ),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: TextStyle(
+                color: selected ? p.onPrimarySoft : p.muted,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
               ),
+            ),
+          ],
         ),
-        const SizedBox(width: 6),
-        Text(
-          '$count',
-          style: TextStyle(fontSize: 12, color: p.muted),
+      ),
+    );
+  }
+}
+
+class _SegmentTab extends StatelessWidget {
+  const _SegmentTab({
+    required this.label,
+    required this.count,
+    required this.active,
+    required this.onTap,
+  });
+
+  final String label;
+  final int count;
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = SolunarPalette.of(context);
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.symmetric(vertical: 9),
+        decoration: BoxDecoration(
+          color: active ? p.surfaceElevated : Colors.transparent,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: active ? p.borderStrong : Colors.transparent,
+          ),
         ),
-      ],
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Text(
+              label,
+              style: TextStyle(
+                color: active ? p.text : p.muted,
+                fontSize: 13,
+                fontWeight: active ? FontWeight.w700 : FontWeight.w600,
+              ),
+            ),
+            const SizedBox(width: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+              decoration: BoxDecoration(
+                color: active ? p.primarySoft : p.bg,
+                borderRadius: BorderRadius.circular(99),
+              ),
+              child: Text(
+                '$count',
+                style: TextStyle(
+                  color: active ? p.onPrimarySoft : p.muted,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -283,43 +723,98 @@ class _HostCard extends StatelessWidget {
   final VoidCallback onConnect;
   final VoidCallback onToggleFavorite;
 
+  IconData _platformIcon(String platform) {
+    final lower = platform.toLowerCase();
+    if (lower.contains('mac')) return Icons.laptop_mac_rounded;
+    if (lower.contains('win')) return Icons.desktop_windows_rounded;
+    return Icons.computer_rounded;
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = SolunarPalette.of(context);
-    return Card(
-      margin: const EdgeInsets.only(bottom: 10),
-      child: ListTile(
-        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-        leading: CircleAvatar(
-          backgroundColor: p.primarySoft,
-          foregroundColor: p.onPrimarySoft,
-          child: const Icon(Icons.computer_rounded),
-        ),
-        title: Text(
-          host.alias,
-          style: const TextStyle(fontWeight: FontWeight.w600),
-        ),
-        subtitle: Text(
-          '${host.id} · ${host.platform}',
-          style: TextStyle(color: p.muted, fontSize: 12),
-        ),
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            IconButton(
-              icon: Icon(
-                host.isFavorite ? Icons.star_rounded : Icons.star_border_rounded,
-                color: host.isFavorite ? p.warn : p.muted,
-              ),
-              onPressed: onToggleFavorite,
-            ),
-            IconButton.filledTonal(
-              icon: const Icon(Icons.arrow_forward_rounded),
-              onPressed: onConnect,
-            ),
-          ],
-        ),
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
         onTap: onConnect,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          decoration: BoxDecoration(
+            color: p.surface,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: p.border),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 42,
+                height: 42,
+                decoration: BoxDecoration(
+                  color: p.primarySoft,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: p.primary.withValues(alpha: 0.25)),
+                ),
+                child: Icon(
+                  _platformIcon(host.platform),
+                  color: p.accent,
+                  size: 21,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      host.alias,
+                      style: TextStyle(
+                        color: p.text,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      '${host.id} · ${host.platform}',
+                      style: TextStyle(
+                        color: p.muted,
+                        fontSize: 12,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                icon: Icon(
+                  host.isFavorite
+                      ? Icons.star_rounded
+                      : Icons.star_border_rounded,
+                  color: host.isFavorite ? p.warn : p.placeholder,
+                  size: 20,
+                ),
+                onPressed: onToggleFavorite,
+              ),
+              const SizedBox(width: 2),
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: p.surfaceElevated,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: p.borderStrong),
+                ),
+                child: Icon(
+                  Icons.arrow_forward_rounded,
+                  size: 17,
+                  color: p.text,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

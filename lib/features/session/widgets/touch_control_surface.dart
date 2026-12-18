@@ -8,14 +8,18 @@ import '../../../core/models/viewer_models.dart';
 /// Multi-mode touch input surface designed for both office precision and low-latency gaming.
 ///
 /// - Trackpad: accelerated relative pointer, tap=LMB, double-tap-hold=drag,
-///   two-finger tap=RMB, two-finger drag=smooth scroll, pinch=zoom.
-/// - DirectTouch: direct coordinate click, long-press=RMB with haptic feedback.
+///   two-finger tap=RMB, two-finger vertical drag=scroll (at 1x) or pan (when zoomed),
+///   two-finger pinch=smooth 1x-4x zoom with focal lock.
+/// - DirectTouch: exact unprojected coordinate click across zoom/aspect-ratio bounds,
+///   long-press=RMB with haptic feedback.
 /// - FpsLook: raw high-sensitivity relative look delta.
 class TouchControlSurface extends StatefulWidget {
   const TouchControlSurface({
     super.key,
     required this.mode,
     required this.cursorNorm,
+    required this.contentAspectRatio,
+    required this.zoomNotifier,
     required this.onCursorChanged,
     required this.onPointerAction,
     required this.child,
@@ -23,6 +27,8 @@ class TouchControlSurface extends StatefulWidget {
 
   final TouchInputMode mode;
   final Offset cursorNorm;
+  final double contentAspectRatio;
+  final ValueNotifier<double> zoomNotifier;
   final ValueChanged<Offset> onCursorChanged;
   final void Function({
     required double normX,
@@ -37,11 +43,12 @@ class TouchControlSurface extends StatefulWidget {
 }
 
 class _TouchControlSurfaceState extends State<TouchControlSurface> {
-  final TransformationController _transformController =
-      TransformationController();
+  double _scale = 1.0;
+  Offset _pan = Offset.zero;
 
   final Map<int, Offset> _activePointers = {};
   Offset? _lastFocal;
+  double? _lastPinchDist;
   int _maxPointersInGesture = 0;
   DateTime? _gestureStart;
   DateTime? _lastSingleTapUp;
@@ -49,9 +56,79 @@ class _TouchControlSurfaceState extends State<TouchControlSurface> {
   double _scrollAccumulator = 0.0;
 
   @override
+  void initState() {
+    super.initState();
+    widget.zoomNotifier.addListener(_onExternalZoomReset);
+  }
+
+  @override
   void dispose() {
-    _transformController.dispose();
+    widget.zoomNotifier.removeListener(_onExternalZoomReset);
     super.dispose();
+  }
+
+  void _onExternalZoomReset() {
+    if ((widget.zoomNotifier.value - 1.0).abs() < 0.01 &&
+        (_scale != 1.0 || _pan != Offset.zero)) {
+      setState(() {
+        _scale = 1.0;
+        _pan = Offset.zero;
+      });
+    }
+  }
+
+  Rect _fittedContentRect(Size viewport) {
+    final ar = widget.contentAspectRatio > 0.1
+        ? widget.contentAspectRatio
+        : (16.0 / 9.0);
+    final viewAr =
+        viewport.height > 0 ? viewport.width / viewport.height : ar;
+    if (viewAr > ar) {
+      final h = viewport.height;
+      final w = h * ar;
+      return Rect.fromLTWH((viewport.width - w) * 0.5, 0, w, h);
+    } else {
+      final w = viewport.width;
+      final h = w / ar;
+      return Rect.fromLTWH(0, (viewport.height - h) * 0.5, w, h);
+    }
+  }
+
+  Offset _screenToNorm(Offset screenPos, Size viewport) {
+    final cx = viewport.width * 0.5;
+    final cy = viewport.height * 0.5;
+    final unscaled = Offset(
+      (screenPos.dx - cx - _pan.dx) / _scale + cx,
+      (screenPos.dy - cy - _pan.dy) / _scale + cy,
+    );
+    final rect = _fittedContentRect(viewport);
+    final nx = ((unscaled.dx - rect.left) / rect.width).clamp(0.0, 1.0);
+    final ny = ((unscaled.dy - rect.top) / rect.height).clamp(0.0, 1.0);
+    return Offset(nx, ny);
+  }
+
+  Offset _normToScreen(Offset norm, Size viewport) {
+    final rect = _fittedContentRect(viewport);
+    final contentPt = Offset(
+      rect.left + norm.dx * rect.width,
+      rect.top + norm.dy * rect.height,
+    );
+    final cx = viewport.width * 0.5;
+    final cy = viewport.height * 0.5;
+    return Offset(
+      (contentPt.dx - cx) * _scale + cx + _pan.dx,
+      (contentPt.dy - cy) * _scale + cy + _pan.dy,
+    );
+  }
+
+  Offset _clampPan(Offset rawPan, double scale, Size viewport) {
+    if (scale <= 1.01) return Offset.zero;
+    final maxDx = viewport.width * (scale - 1.0) * 0.5;
+    final maxDy = viewport.height * (scale - 1.0) * 0.5;
+    return Offset(
+      rawPan.dx.clamp(-maxDx, maxDx),
+      rawPan.dy.clamp(-maxDy, maxDy),
+    );
   }
 
   double _applyAcceleration(double delta) {
@@ -60,15 +137,21 @@ class _TouchControlSurfaceState extends State<TouchControlSurface> {
     return delta * gain;
   }
 
+  double _twoFingerDistance() {
+    if (_activePointers.length < 2) return 0.0;
+    final pts = _activePointers.values.toList(growable: false);
+    return (pts[0] - pts[1]).distance;
+  }
+
   void _handlePointerDown(PointerDownEvent e, Size viewport) {
     _activePointers[e.pointer] = e.localPosition;
     if (_activePointers.length == 1) {
       _gestureStart = DateTime.now();
       _maxPointersInGesture = 1;
       _lastFocal = e.localPosition;
+      _lastPinchDist = null;
       _scrollAccumulator = 0.0;
 
-      // Double-tap-and-hold initiates left-button drag (text selection / window drag)
       if (widget.mode == TouchInputMode.trackpad && _lastSingleTapUp != null) {
         final gap = DateTime.now().difference(_lastSingleTapUp!);
         if (gap.inMilliseconds <= 260) {
@@ -85,6 +168,7 @@ class _TouchControlSurfaceState extends State<TouchControlSurface> {
       _maxPointersInGesture =
           math.max(_maxPointersInGesture, _activePointers.length);
       _lastFocal = _centroid();
+      _lastPinchDist = _twoFingerDistance();
     }
   }
 
@@ -99,9 +183,10 @@ class _TouchControlSurfaceState extends State<TouchControlSurface> {
 
       if (widget.mode == TouchInputMode.trackpad ||
           widget.mode == TouchInputMode.fpsLook) {
-        final gain = widget.mode == TouchInputMode.fpsLook ? 1.6 : 1.0;
-        final dx = _applyAcceleration(delta.dx) * gain / viewport.width;
-        final dy = _applyAcceleration(delta.dy) * gain / viewport.height;
+        final gain = widget.mode == TouchInputMode.fpsLook ? 1.6 : (1.0 / _scale);
+        final rect = _fittedContentRect(viewport);
+        final dx = _applyAcceleration(delta.dx) * gain / rect.width;
+        final dy = _applyAcceleration(delta.dy) * gain / rect.height;
         final next = Offset(
           (widget.cursorNorm.dx + dx).clamp(0.0, 1.0),
           (widget.cursorNorm.dy + dy).clamp(0.0, 1.0),
@@ -113,35 +198,54 @@ class _TouchControlSurfaceState extends State<TouchControlSurface> {
           buttons: _isDraggingSelection ? 1 : 0,
         );
       } else {
-        final next = Offset(
-          (e.localPosition.dx / viewport.width).clamp(0.0, 1.0),
-          (e.localPosition.dy / viewport.height).clamp(0.0, 1.0),
-        );
+        final next = _screenToNorm(e.localPosition, viewport);
         widget.onCursorChanged(next);
         widget.onPointerAction(normX: next.dx, normY: next.dy);
       }
     } else if (_activePointers.length == 2) {
-      // Two-finger vertical drag -> smooth mouse wheel scroll
       final center = _centroid();
-      final prev = _lastFocal ?? center;
-      final dy = center.dy - prev.dy;
+      final prevCenter = _lastFocal ?? center;
+      final dist = _twoFingerDistance();
+      final prevDist = _lastPinchDist ?? dist;
       _lastFocal = center;
-      _scrollAccumulator += dy;
-      if (_scrollAccumulator.abs() >= 14.0) {
-        final steps = (_scrollAccumulator / 14.0).truncate();
-        _scrollAccumulator -= steps * 14.0;
-        widget.onPointerAction(
-          normX: widget.cursorNorm.dx,
-          normY: widget.cursorNorm.dy,
-          wheelY: steps * 120,
-        );
+      _lastPinchDist = dist;
+
+      final panDelta = center - prevCenter;
+      final distDelta = (dist - prevDist).abs();
+
+      if (widget.mode != TouchInputMode.fpsLook &&
+          prevDist > 20.0 &&
+          (distDelta > 1.8 || _scale > 1.02)) {
+        final nextScale = (_scale * (dist / prevDist)).clamp(1.0, 4.0);
+        final nextPan = _clampPan(_pan + panDelta, nextScale, viewport);
+        setState(() {
+          _scale = nextScale < 1.03 ? 1.0 : nextScale;
+          _pan = _scale == 1.0 ? Offset.zero : nextPan;
+        });
+        widget.zoomNotifier.value = _scale;
+      } else {
+        // Two-finger vertical drag at 1x -> smooth mouse wheel scroll
+        _scrollAccumulator += panDelta.dy;
+        if (_scrollAccumulator.abs() >= 14.0) {
+          final steps = (_scrollAccumulator / 14.0).truncate();
+          _scrollAccumulator -= steps * 14.0;
+          widget.onPointerAction(
+            normX: widget.cursorNorm.dx,
+            normY: widget.cursorNorm.dy,
+            wheelY: steps * 120,
+          );
+        }
       }
     }
   }
 
   void _handlePointerUp(PointerUpEvent e, Size viewport) {
     _activePointers.remove(e.pointer);
-    if (_activePointers.isNotEmpty) return;
+    if (_activePointers.isNotEmpty) {
+      _lastFocal = _centroid();
+      _lastPinchDist = null;
+      return;
+    }
 
     if (_isDraggingSelection) {
       _isDraggingSelection = false;
@@ -162,10 +266,7 @@ class _TouchControlSurfaceState extends State<TouchControlSurface> {
         if (widget.mode == TouchInputMode.directTouch &&
             viewport.width > 0 &&
             viewport.height > 0) {
-          final next = Offset(
-            (e.localPosition.dx / viewport.width).clamp(0.0, 1.0),
-            (e.localPosition.dy / viewport.height).clamp(0.0, 1.0),
-          );
+          final next = _screenToNorm(e.localPosition, viewport);
           widget.onCursorChanged(next);
           _click(next, buttonMask: 1);
         } else {
@@ -173,7 +274,6 @@ class _TouchControlSurfaceState extends State<TouchControlSurface> {
         }
         _lastSingleTapUp = DateTime.now();
       } else if (_maxPointersInGesture == 2) {
-        // Two-finger tap -> right click
         HapticFeedback.lightImpact();
         _click(widget.cursorNorm, buttonMask: 2);
       }
@@ -183,10 +283,7 @@ class _TouchControlSurfaceState extends State<TouchControlSurface> {
   void _handleLongPress(LongPressStartDetails details, Size viewport) {
     if (widget.mode != TouchInputMode.directTouch) return;
     if (viewport.width <= 0 || viewport.height <= 0) return;
-    final next = Offset(
-      (details.localPosition.dx / viewport.width).clamp(0.0, 1.0),
-      (details.localPosition.dy / viewport.height).clamp(0.0, 1.0),
-    );
+    final next = _screenToNorm(details.localPosition, viewport);
     HapticFeedback.mediumImpact();
     widget.onCursorChanged(next);
     _click(next, buttonMask: 2);
@@ -212,6 +309,8 @@ class _TouchControlSurfaceState extends State<TouchControlSurface> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final viewport = constraints.biggest;
+        final cursorPt = _normToScreen(widget.cursorNorm, viewport);
+
         return Listener(
           behavior: HitTestBehavior.opaque,
           onPointerDown: (e) => _handlePointerDown(e, viewport),
@@ -223,33 +322,35 @@ class _TouchControlSurfaceState extends State<TouchControlSurface> {
             onLongPressStart: (d) => _handleLongPress(d, viewport),
             child: Stack(
               children: [
-                InteractiveViewer(
-                  transformationController: _transformController,
-                  minScale: 1.0,
-                  maxScale: 4.0,
-                  panEnabled: false,
-                  scaleEnabled: widget.mode != TouchInputMode.fpsLook,
-                  child: SizedBox.expand(child: widget.child),
+                ClipRect(
+                  child: Transform.translate(
+                    offset: _pan,
+                    child: Transform.scale(
+                      scale: _scale,
+                      alignment: Alignment.center,
+                      child: SizedBox.expand(child: widget.child),
+                    ),
+                  ),
                 ),
                 if (widget.mode == TouchInputMode.trackpad)
                   Positioned(
-                    left: widget.cursorNorm.dx * viewport.width - 7,
-                    top: widget.cursorNorm.dy * viewport.height - 7,
+                    left: cursorPt.dx - 7,
+                    top: cursorPt.dy - 7,
                     child: IgnorePointer(
                       child: Container(
                         width: 14,
                         height: 14,
                         decoration: BoxDecoration(
                           color: _isDraggingSelection
-                              ? const Color(0xFF8E75FF)
+                              ? const Color(0xFF8582FF)
                               : Colors.white,
                           shape: BoxShape.circle,
                           border: Border.all(
-                            color: const Color(0xFF0F0E13),
+                            color: const Color(0xFF0A0D14),
                             width: 2,
                           ),
                           boxShadow: const [
-                            BoxShadow(color: Colors.black54, blurRadius: 4),
+                            BoxShadow(color: Colors.black54, blurRadius: 5),
                           ],
                         ),
                       ),

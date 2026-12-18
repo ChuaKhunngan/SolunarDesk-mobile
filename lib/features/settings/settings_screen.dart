@@ -3,6 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/l10n/app_strings.dart';
 import '../../core/models/viewer_models.dart';
+import '../../core/theme/solunar_brand_mark.dart';
+import '../../core/theme/solunar_palette.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key});
@@ -33,22 +35,40 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final settings = ref.watch(viewerSettingsProvider);
     final notifier = ref.read(viewerSettingsProvider.notifier);
     final s = AppStringsScope.of(context);
+    final p = SolunarPalette.of(context);
 
     return Scaffold(
-      appBar: AppBar(title: Text(s.t('tab_settings'))),
+      appBar: AppBar(
+        titleSpacing: 16,
+        title: Text(
+          s.t('tab_settings'),
+          style: TextStyle(
+            color: p.text,
+            fontSize: 18,
+            fontWeight: FontWeight.w800,
+          ),
+        ),
+      ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
         children: [
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(s.t('theme'),
-                      style: Theme.of(context).textTheme.titleSmall),
-                  const SizedBox(height: 12),
-                  SegmentedButton<ThemeMode>(
+          _SettingsCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  s.t('theme'),
+                  style: TextStyle(
+                    color: p.muted,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                SizedBox(
+                  width: double.infinity,
+                  child: SegmentedButton<ThemeMode>(
+                    showSelectedIcon: false,
                     segments: [
                       ButtonSegment(
                         value: ThemeMode.dark,
@@ -67,12 +87,24 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     onSelectionChanged: (sel) =>
                         notifier.setThemeMode(sel.first),
                   ),
-                  const SizedBox(height: 14),
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(s.t('language')),
-                    trailing: DropdownButton<AppLanguage>(
+                ),
+                const SizedBox(height: 14),
+                Divider(height: 1, color: p.border),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Text(
+                      s.t('language'),
+                      style: TextStyle(
+                        color: p.text,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const Spacer(),
+                    DropdownButton<AppLanguage>(
                       value: settings.language,
+                      dropdownColor: p.surfaceElevated,
                       underline: const SizedBox.shrink(),
                       onChanged: (v) {
                         if (v != null) notifier.setLanguage(v);
@@ -81,42 +113,68 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         for (final lang in AppLanguage.values)
                           DropdownMenuItem(
                             value: lang,
-                            child: Text(lang.nativeName),
+                            child: Text(
+                              lang.nativeName,
+                              style: TextStyle(color: p.text, fontSize: 13),
+                            ),
                           ),
                       ],
                     ),
-                  ),
-                ],
-              ),
+                  ],
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 12),
-          Card(
+          _SettingsCard(
+            padding: EdgeInsets.zero,
             child: Column(
               children: [
                 ListTile(
-                  title: Text(s.t('default_scene')),
-                  subtitle: Text(settings.defaultScene.spec),
+                  title: Text(
+                    s.t('default_scene'),
+                    style: TextStyle(
+                      color: p.text,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    settings.defaultScene.spec,
+                    style: TextStyle(color: p.muted, fontSize: 11),
+                  ),
                   trailing: DropdownButton<ScenePolicy>(
                     value: settings.defaultScene,
+                    dropdownColor: p.surfaceElevated,
                     underline: const SizedBox.shrink(),
                     onChanged: (v) {
                       if (v != null) notifier.setDefaultScene(v);
                     },
                     items: [
-                      for (final p in ScenePolicy.values)
+                      for (final policy in ScenePolicy.values)
                         DropdownMenuItem(
-                          value: p,
-                          child: Text(s.t(p.l10nKey)),
+                          value: policy,
+                          child: Text(
+                            s.t(policy.l10nKey),
+                            style: TextStyle(color: p.text, fontSize: 13),
+                          ),
                         ),
                     ],
                   ),
                 ),
-                const Divider(height: 1),
+                Divider(height: 1, color: p.border),
                 ListTile(
-                  title: Text(s.t('default_touch')),
+                  title: Text(
+                    s.t('default_touch'),
+                    style: TextStyle(
+                      color: p.text,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
                   trailing: DropdownButton<TouchInputMode>(
                     value: settings.touchMode,
+                    dropdownColor: p.surfaceElevated,
                     underline: const SizedBox.shrink(),
                     onChanged: (v) {
                       if (v != null) notifier.setTouchMode(v);
@@ -125,14 +183,63 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       for (final m in TouchInputMode.values)
                         DropdownMenuItem(
                           value: m,
-                          child: Text(s.t(m.l10nKey)),
+                          child: Text(
+                            s.t(m.l10nKey),
+                            style: TextStyle(color: p.text, fontSize: 13),
+                          ),
                         ),
                     ],
                   ),
                 ),
-                const Divider(height: 1),
+                Divider(height: 1, color: p.border),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Text(
+                            s.t('opacity'),
+                            style: TextStyle(
+                              color: p.text,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const Spacer(),
+                          Text(
+                            '${(settings.overlayOpacity * 100).round()}%',
+                            style: TextStyle(
+                              color: p.muted,
+                              fontSize: 12,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      Slider(
+                        value: settings.overlayOpacity,
+                        min: 0.25,
+                        max: 1.0,
+                        activeColor: p.primary,
+                        onChanged: notifier.setOverlayOpacity,
+                      ),
+                    ],
+                  ),
+                ),
+                Divider(height: 1, color: p.border),
                 SwitchListTile(
-                  title: Text(s.t('show_hud')),
+                  title: Text(
+                    s.t('show_hud'),
+                    style: TextStyle(
+                      color: p.text,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
                   value: settings.showHudByDefault,
                   onChanged: notifier.setShowHudByDefault,
                 ),
@@ -140,43 +247,113 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ),
           const SizedBox(height: 12),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(s.t('network'),
-                      style: Theme.of(context).textTheme.titleSmall),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: _serverController,
-                    onChanged: notifier.setSignalServer,
-                    decoration: InputDecoration(
-                      labelText: s.t('signal_server'),
-                      hintText: s.t('signal_hint'),
+          _SettingsCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  s.t('network'),
+                  style: TextStyle(
+                    color: p.muted,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _serverController,
+                  onChanged: notifier.setSignalServer,
+                  style: TextStyle(color: p.text, fontSize: 14),
+                  decoration: InputDecoration(
+                    labelText: s.t('signal_server'),
+                    hintText: s.t('signal_hint'),
+                    prefixIcon:
+                        Icon(Icons.dns_outlined, size: 19, color: p.muted),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    s.t('probe_443'),
+                    style: TextStyle(
+                      color: p.text,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
-                  const SizedBox(height: 6),
-                  SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(s.t('probe_443')),
-                    value: settings.preferPort443Probe,
-                    onChanged: notifier.setPreferPort443Probe,
-                  ),
-                ],
-              ),
+                  value: settings.preferPort443Probe,
+                  onChanged: notifier.setPreferPort443Probe,
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 12),
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.verified_outlined),
-              title: Text('${s.t('brand')} v0.2.0'),
-              trailing: Text(s.t('license')),
+          _SettingsCard(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            child: Row(
+              children: [
+                const SolunarBrandMark(size: 26),
+                const SizedBox(width: 12),
+                Text(
+                  '${s.t('brand')} v0.2.1',
+                  style: TextStyle(
+                    color: p.text,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const Spacer(),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: p.surfaceElevated,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: p.border),
+                  ),
+                  child: Text(
+                    s.t('license'),
+                    style: TextStyle(
+                      color: p.muted,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _SettingsCard extends StatelessWidget {
+  const _SettingsCard({
+    required this.child,
+    this.padding = const EdgeInsets.all(16),
+  });
+
+  final Widget child;
+  final EdgeInsetsGeometry padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = SolunarPalette.of(context);
+    return Material(
+      color: p.surface,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(color: p.border),
+      ),
+      child: Padding(
+        padding: padding,
+        child: child,
       ),
     );
   }
