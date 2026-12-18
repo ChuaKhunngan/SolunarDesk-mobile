@@ -22,6 +22,7 @@ fi
 
 export ANDROID_HOME="$SOLUNAR_MOBILE_ENV/android-sdk"
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
+export ANDROID_AVD_HOME="$SOLUNAR_MOBILE_ENV/avd"
 export GRADLE_USER_HOME="$SOLUNAR_MOBILE_ENV/gradle-home"
 
 if [ -d "$ANDROID_HOME/ndk" ]; then
@@ -32,7 +33,7 @@ if [ -d "$ANDROID_HOME/ndk" ]; then
 fi
 
 # 仅在当前 shell 会话前置 PATH
-_extra_path="$SOLUNAR_FLUTTER_SDK/bin:$CARGO_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools"
+_extra_path="$SOLUNAR_FLUTTER_SDK/bin:$CARGO_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator"
 if [ -n "${JAVA_HOME:-}" ]; then
   _extra_path="$JAVA_HOME/bin:$_extra_path"
 fi
