@@ -1,0 +1,256 @@
+//! Clean C-ABI FFI surface for Dart `dart:ffi` bindings on Android.
+
+use std::ffi::CStr;
+use std::os::raw::c_char;
+
+use mobile_wire::{ControllerFrame, ScenePreset};
+use protocol_v06::kernel::VideoCodec;
+
+use crate::session::{ConnectSpec, SessionRegistry, TelemetrySnapshot};
+use crate::transport::{KeyInput, PointerInput};
+
+#[repr(C)]
+pub struct NativeVideoFrame {
+    /// 1=H264, 2=H265, 3=AV1, 4=VP9, 5=VP8
+    pub codec: u8,
+    pub keyframe: u8,
+    pub display: i16,
+    pub pts: i64,
+    pub data_ptr: *mut u8,
+    pub data_len: usize,
+}
+
+#[no_mangle]
+pub extern "C" fn sm_core_version() -> u32 {
+    0x0002_0100 // v0.2.1 (Protocol A kernelized)
+}
+
+/// Opens a viewer session and returns a non-zero session handle (0 on invalid input).
+///
+/// # Safety
+/// `target_utf8`, `password_utf8`, and `signal_utf8` must be valid NUL-terminated C strings or null.
+#[no_mangle]
+pub unsafe extern "C" fn sm_session_open(
+    target_utf8: *const c_char,
+    password_utf8: *const c_char,
+    signal_utf8: *const c_char,
+    scene_wire: u8,
+    direct_ip_only: bool,
+) -> u64 {
+    if target_utf8.is_null() {
+        return 0;
+    }
+    let target = match CStr::from_ptr(target_utf8).to_str() {
+        Ok(s) if !s.trim().is_empty() => s.trim().to_owned(),
+        _ => return 0,
+    };
+    let password = if password_utf8.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(password_utf8)
+            .to_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let signal = if signal_utf8.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(signal_utf8)
+            .to_str()
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    let scene = ScenePreset::from_wire(scene_wire).unwrap_or(ScenePreset::Balanced);
+    SessionRegistry::global().open(ConnectSpec {
+        target_id_or_host: target,
+        password,
+        signal_server: signal,
+        scene,
+        direct_ip_only,
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn sm_session_close(handle: u64) -> bool {
+    SessionRegistry::global().close(handle)
+}
+
+#[no_mangle]
+pub extern "C" fn sm_session_set_scene(handle: u64, scene_wire: u8) -> bool {
+    let Some(preset) = ScenePreset::from_wire(scene_wire) else {
+        return false;
+    };
+    SessionRegistry::global().set_scene(handle, preset)
+}
+
+#[no_mangle]
+pub extern "C" fn sm_session_switch_display(handle: u64, display_idx: i32) -> bool {
+    SessionRegistry::global().switch_display(handle, display_idx)
+}
+
+#[no_mangle]
+pub extern "C" fn sm_session_refresh_video(handle: u64) -> bool {
+    SessionRegistry::global().refresh_video(handle)
+}
+
+#[no_mangle]
+pub extern "C" fn sm_session_send_pointer(
+    handle: u64,
+    norm_x: f32,
+    norm_y: f32,
+    buttons: u8,
+    wheel_y: i16,
+) -> bool {
+    SessionRegistry::global().record_pointer(
+        handle,
+        PointerInput {
+            norm_x,
+            norm_y,
+            buttons,
+            wheel_y,
+        },
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn sm_session_send_key(
+    handle: u64,
+    key_code: u32,
+    pressed: bool,
+    modifiers: u8,
+) -> bool {
+    SessionRegistry::global().record_key(
+        handle,
+        KeyInput {
+            key_code,
+            pressed,
+            modifiers,
+        },
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn sm_session_send_gamepad(
+    handle: u64,
+    slot: u8,
+    flags: u8,
+    buttons: u16,
+    left_trigger: u8,
+    right_trigger: u8,
+    lx: i16,
+    ly: i16,
+    rx: i16,
+    ry: i16,
+) -> bool {
+    SessionRegistry::global().record_gamepad(
+        handle,
+        ControllerFrame {
+            slot,
+            flags,
+            button_mask: buttons,
+            left_trigger,
+            right_trigger,
+            left_stick_x: lx,
+            left_stick_y: ly,
+            right_stick_x: rx,
+            right_stick_y: ry,
+            reserved: 0,
+        },
+    )
+}
+
+/// Pops the next encoded video frame from the session's bounded queue.
+/// Caller must release `data_ptr` via `sm_video_frame_free(data_ptr, data_len)`.
+///
+/// # Safety
+/// `out_frame` must be a valid writable pointer to `NativeVideoFrame`.
+#[no_mangle]
+pub unsafe extern "C" fn sm_session_poll_video(
+    handle: u64,
+    out_frame: *mut NativeVideoFrame,
+) -> bool {
+    if out_frame.is_null() {
+        return false;
+    }
+    let Some(frame) = SessionRegistry::global().poll_video_frame(handle) else {
+        return false;
+    };
+    let codec = match frame.codec {
+        VideoCodec::H264 => 1,
+        VideoCodec::H265 => 2,
+        VideoCodec::Av1 => 3,
+        VideoCodec::Vp9 => 4,
+        VideoCodec::Vp8 => 5,
+    };
+    let boxed: Box<[u8]> = frame.data.into_boxed_slice();
+    let len = boxed.len();
+    let ptr = Box::into_raw(boxed) as *mut u8;
+    *out_frame = NativeVideoFrame {
+        codec,
+        keyframe: u8::from(frame.keyframe),
+        display: frame.display.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        pts: frame.pts,
+        data_ptr: ptr,
+        data_len: len,
+    };
+    true
+}
+
+/// Frees a video frame buffer previously returned by `sm_session_poll_video`.
+///
+/// # Safety
+/// `data_ptr` and `data_len` must come from a prior `sm_session_poll_video` call.
+#[no_mangle]
+pub unsafe extern "C" fn sm_video_frame_free(data_ptr: *mut u8, data_len: usize) {
+    if data_ptr.is_null() {
+        return;
+    }
+    let slice = std::ptr::slice_from_raw_parts_mut(data_ptr, data_len);
+    drop(Box::from_raw(slice));
+}
+
+/// Copies the latest UTF-8 error message into `buf` (NUL-terminated) and returns byte length.
+///
+/// # Safety
+/// `buf` must point to at least `buf_len` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sm_session_last_error(
+    handle: u64,
+    buf: *mut u8,
+    buf_len: usize,
+) -> usize {
+    if buf.is_null() || buf_len == 0 {
+        return 0;
+    }
+    let Some(msg) = SessionRegistry::global().last_error(handle) else {
+        *buf = 0;
+        return 0;
+    };
+    let bytes = msg.as_bytes();
+    let copy_len = bytes.len().min(buf_len - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, copy_len);
+    *buf.add(copy_len) = 0;
+    copy_len
+}
+
+/// Copies the latest telemetry snapshot into `out_snapshot`.
+///
+/// # Safety
+/// `out_snapshot` must be a valid writable pointer to `TelemetrySnapshot`.
+#[no_mangle]
+pub unsafe extern "C" fn sm_session_telemetry(
+    handle: u64,
+    out_snapshot: *mut TelemetrySnapshot,
+) -> bool {
+    if out_snapshot.is_null() {
+        return false;
+    }
+    match SessionRegistry::global().telemetry(handle) {
+        Some(snap) => {
+            *out_snapshot = snap;
+            true
+        }
+        None => false,
+    }
+}

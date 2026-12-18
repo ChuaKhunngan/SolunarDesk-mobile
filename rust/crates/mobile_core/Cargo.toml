@@ -1,0 +1,23 @@
+[package]
+name = "mobile_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room session engine and C-ABI bridge for SolunarDesk Mobile"
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+mobile_wire = { path = "../mobile_wire" }
+protocol_v06 = { path = "../protocol_v06" }
+tokio = { version = "1.44", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+bytes = "1.10"
+crypto_box = { version = "0.9", features = ["salsa20", "seal"] }
+crypto_secretbox = "0.1"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+aes-gcm = "0.10"
+sha2 = "0.10"
+rand = "0.8"
+base64 = "0.22"
+thiserror = "2.0"

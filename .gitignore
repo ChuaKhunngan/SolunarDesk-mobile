@@ -1,0 +1,41 @@
+# Reference desktop source & local private notes (strictly excluded from git)
+SolunarDesk-0.6.5/
+.local/
+
+# Flutter / Dart
+.dart_tool/
+.packages
+.pub-cache/
+.pub/
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+*.iml
+
+# Rust
+rust/target/
+rust/Cargo.lock
+
+# iOS / macOS
+ios/Pods/
+ios/.symlinks/
+ios/Flutter/Flutter.framework
+ios/Flutter/Flutter.podspec
+ios/Flutter/Generated.xcconfig
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+.DS_Store
+
+# Android
+android/.gradle/
+android/local.properties
+android/app/src/main/jniLibs/
+android/app/debug/
+android/app/profile/
+android/app/release/
+*.keystore
+*.jks
+
+# IDE
+.vscode/
+.idea/

@@ -1,0 +1,9 @@
+include: package:flutter_lints/flutter.yaml
+
+analyzer:
+  exclude:
+    - SolunarDesk-0.6.5/**
+    - rust/**
+    - build/**
+    - android/**
+    - ios/**

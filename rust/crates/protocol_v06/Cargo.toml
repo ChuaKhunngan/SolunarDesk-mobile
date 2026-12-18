@@ -1,0 +1,18 @@
+[package]
+name = "protocol_v06"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room, strictly kernelized SolunarDesk 0.6.x (Protocol A) viewer client"
+
+[dependencies]
+mobile_wire = { path = "../mobile_wire" }
+base64 = "0.22"
+bytes = "1.10"
+crypto_box = { version = "0.9", features = ["salsa20", "seal"] }
+crypto_secretbox = "0.1"
+ed25519-dalek = "2.1"
+rand = "0.8"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }

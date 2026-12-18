@@ -1,0 +1,376 @@
+//! Clean-room Protocol A E2EE handshake, authentication, and async session runner.
+
+use crate::framing::{KxTranscript, ProtocolTcpStream, StreamCipher, KX_VERSION_LATEST};
+use crate::kernel::{
+    KernelCommand, KernelEvent, KernelState, ProtocolConfig, ProtocolSessionHandle,
+    RemotePeerInfo,
+};
+use crate::signal::establish_transport;
+use crate::wire::{
+    decode_id_pk_proto, decode_session_message, encode_gamepad_payload, encode_key_event,
+    encode_login_request, encode_mouse_event, encode_public_key_message, encode_refresh_video,
+    encode_switch_display, encode_test_delay_message, LoginResultMsg, SessionInbound,
+};
+use base64::Engine;
+use crypto_box::aead::Aead;
+use crypto_box::{PublicKey as BoxPublicKey, SalsaBox, SecretKey as BoxSecretKey};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use rand::RngCore;
+use sha2::{Digest, Sha256};
+use std::time::Duration;
+use thiserror::Error;
+use tokio::sync::mpsc;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("signal error: {0}")]
+    Signal(#[from] crate::signal::SignalError),
+    #[error("framing error: {0}")]
+    Framing(#[from] crate::framing::FramingError),
+    #[error("invalid signal public key")]
+    InvalidSignalKey,
+    #[error("ed25519 signature verification failed")]
+    SignatureInvalid,
+    #[error("peer identity mismatch (expected {expected}, got {actual})")]
+    PeerIdMismatch { expected: String, actual: String },
+    #[error("unexpected handshake message")]
+    UnexpectedHandshake,
+    #[error("crypto_box seal failed")]
+    BoxSealFailed,
+    #[error("login rejected: {0}")]
+    LoginRejected(String),
+    #[error("handshake timed out")]
+    Timeout,
+}
+
+/// Verifies a libsodium `crypto_sign` blob (64-byte Ed25519 signature || message) and returns the inner message.
+fn open_ed25519_signed<'a>(blob: &'a [u8], pk_bytes: &[u8; 32]) -> Result<&'a [u8], ClientError> {
+    if blob.len() < 64 {
+        return Err(ClientError::SignatureInvalid);
+    }
+    let vk = VerifyingKey::from_bytes(pk_bytes).map_err(|_| ClientError::SignatureInvalid)?;
+    let sig_arr: [u8; 64] = blob[..64]
+        .try_into()
+        .map_err(|_| ClientError::SignatureInvalid)?;
+    let sig = Signature::from_bytes(&sig_arr);
+    let msg = &blob[64..];
+    vk.verify(msg, &sig)
+        .map_err(|_| ClientError::SignatureInvalid)?;
+    Ok(msg)
+}
+
+fn decode_signal_root_key(key_b64: &str) -> Result<[u8; 32], ClientError> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(key_b64.trim())
+        .map_err(|_| ClientError::InvalidSignalKey)?;
+    if raw.len() != 32 {
+        return Err(ClientError::InvalidSignalKey);
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&raw);
+    Ok(arr)
+}
+
+/// Performs the Protocol A peer-authenticated X25519 + XSalsa20-Poly1305 handshake.
+async fn perform_e2ee_handshake(
+    peer_id: &str,
+    signed_id_pk: &[u8],
+    signal_key_b64: &str,
+    stream: &mut ProtocolTcpStream,
+    transport: crate::kernel::TransportKind,
+) -> Result<bool, ClientError> {
+    if signed_id_pk.is_empty() {
+        // Direct IP or unsigned path: send an empty Message so peer advances to Hash.
+        stream.send_frame(&[]).await?;
+        return Ok(false);
+    }
+
+    let root_pk = decode_signal_root_key(signal_key_b64)?;
+    let id_pk_bytes = open_ed25519_signed(signed_id_pk, &root_pk)?;
+    let id_pk = decode_id_pk_proto(id_pk_bytes).ok_or(ClientError::UnexpectedHandshake)?;
+    if id_pk.id != peer_id || id_pk.pk.len() != 32 {
+        return Err(ClientError::PeerIdMismatch {
+            expected: peer_id.to_string(),
+            actual: id_pk.id,
+        });
+    }
+    let mut peer_ed25519_pk = [0u8; 32];
+    peer_ed25519_pk.copy_from_slice(&id_pk.pk);
+
+    let first_frame = stream
+        .recv_frame_timeout(HANDSHAKE_TIMEOUT)
+        .await?
+        .ok_or(ClientError::Timeout)?;
+    let Some(SessionInbound::SignedId(signed_ephemeral)) =
+        decode_session_message(&first_frame, transport, false)
+    else {
+        return Err(ClientError::UnexpectedHandshake);
+    };
+
+    let eph_bytes = open_ed25519_signed(&signed_ephemeral, &peer_ed25519_pk)?;
+    let eph = decode_id_pk_proto(eph_bytes).ok_or(ClientError::UnexpectedHandshake)?;
+    if eph.id != peer_id || eph.pk.len() != 32 {
+        return Err(ClientError::PeerIdMismatch {
+            expected: peer_id.to_string(),
+            actual: eph.id,
+        });
+    }
+    let mut their_x25519_pk = [0u8; 32];
+    their_x25519_pk.copy_from_slice(&eph.pk);
+
+    let mut rng = rand::rngs::OsRng;
+    let our_sk = BoxSecretKey::generate(&mut rng);
+    let our_pk_bytes = *our_sk.public_key().as_bytes();
+    let mut symmetric_key = [0u8; 32];
+    rng.fill_bytes(&mut symmetric_key);
+
+    let salsa_box = SalsaBox::new(&BoxPublicKey::from(their_x25519_pk), &our_sk);
+    let zero_nonce = crypto_box::Nonce::from([0u8; 24]);
+    let sealed_key = salsa_box
+        .encrypt(&zero_nonce, symmetric_key.as_slice())
+        .map_err(|_| ClientError::BoxSealFailed)?;
+
+    let picked_kx = eph.kx_version.min(KX_VERSION_LATEST);
+    let pk_msg = encode_public_key_message(&our_pk_bytes, &sealed_key, picked_kx);
+    stream.send_frame(&pk_msg).await?;
+
+    let cipher = if picked_kx >= 1 {
+        StreamCipher::new_v1_split(
+            symmetric_key,
+            true,
+            &KxTranscript {
+                initiator_pk: &our_pk_bytes,
+                responder_pk: &their_x25519_pk,
+                advertised: eph.kx_version,
+                picked: picked_kx,
+            },
+        )?
+    } else {
+        StreamCipher::new_v0(symmetric_key)
+    };
+    stream.enable_cipher(cipher);
+    Ok(true)
+}
+
+fn compute_password_digest(password: &str, salt: &str, challenge: &str) -> Vec<u8> {
+    if password.is_empty() {
+        return Vec::new();
+    }
+    let mut h1 = Sha256::new();
+    h1.update(password.as_bytes());
+    h1.update(salt.as_bytes());
+    let stage1 = h1.finalize();
+
+    let mut h2 = Sha256::new();
+    h2.update(stage1);
+    h2.update(challenge.as_bytes());
+    h2.finalize().to_vec()
+}
+
+/// Spawns a fully isolated Protocol A session task and returns its decoupled command/event channels.
+pub fn spawn_session(cfg: ProtocolConfig) -> ProtocolSessionHandle {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (evt_tx, evt_rx) = mpsc::unbounded_channel();
+
+    tokio::spawn(async move {
+        if let Err(err) = run_session_loop(cfg, cmd_rx, evt_tx.clone()).await {
+            let _ = evt_tx.send(KernelEvent::Error(err.to_string()));
+        }
+        let _ = evt_tx.send(KernelEvent::StateChanged(KernelState::Disconnected));
+    });
+
+    ProtocolSessionHandle { cmd_tx, evt_rx }
+}
+
+async fn run_session_loop(
+    cfg: ProtocolConfig,
+    mut cmd_rx: mpsc::UnboundedReceiver<KernelCommand>,
+    evt_tx: mpsc::UnboundedSender<KernelEvent>,
+) -> Result<(), ClientError> {
+    let _ = evt_tx.send(KernelEvent::StateChanged(KernelState::Connecting));
+    let mut established = establish_transport(&cfg).await?;
+
+    let _ = evt_tx.send(KernelEvent::StateChanged(KernelState::Handshaking));
+    let secured = perform_e2ee_handshake(
+        &cfg.target,
+        &established.signed_id_pk,
+        &cfg.signal_key,
+        &mut established.stream,
+        established.transport,
+    )
+    .await?;
+
+    let _ = evt_tx.send(KernelEvent::StateChanged(KernelState::Authenticating));
+    let peer_info = authenticate_session(&cfg, &mut established.stream, established.transport, secured).await?;
+
+    let _ = evt_tx.send(KernelEvent::Connected(peer_info));
+    let _ = evt_tx.send(KernelEvent::StateChanged(KernelState::Streaming));
+
+    let mut stream = established.stream;
+    let transport = established.transport;
+
+    loop {
+        tokio::select! {
+            incoming = stream.recv_frame() => {
+                let raw = match incoming {
+                    Ok(bytes) => bytes,
+                    Err(crate::framing::FramingError::UnexpectedEof) => break,
+                    Err(e) => return Err(ClientError::Framing(e)),
+                };
+                if raw.is_empty() {
+                    continue;
+                }
+                if let Some(msg) = decode_session_message(&raw, transport, secured) {
+                    match msg {
+                        SessionInbound::VideoFrames(frames) => {
+                            for frame in frames {
+                                if evt_tx.send(KernelEvent::VideoFrame(frame)).is_err() {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        SessionInbound::AudioFormat { sample_rate, channels } => {
+                            let _ = evt_tx.send(KernelEvent::AudioFormat { sample_rate, channels });
+                        }
+                        SessionInbound::AudioFrame(data) => {
+                            let _ = evt_tx.send(KernelEvent::AudioFrame(data));
+                        }
+                        SessionInbound::TestDelay(td) => {
+                            if !td.from_client {
+                                let echo = encode_test_delay_message(&td);
+                                stream.send_frame(&echo).await?;
+                            }
+                            if td.last_delay > 0 {
+                                let _ = evt_tx.send(KernelEvent::DelayTelemetry { rtt_ms: td.last_delay });
+                            }
+                        }
+                        SessionInbound::CloseReason(reason) => {
+                            let _ = evt_tx.send(KernelEvent::CloseReason(reason));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else {
+                    break;
+                };
+                match cmd {
+                    KernelCommand::Mouse { mask, x, y, modifiers } => {
+                        let bytes = encode_mouse_event(mask, x, y, &modifiers);
+                        stream.send_frame(&bytes).await?;
+                    }
+                    KernelCommand::Key { down, press, control_key, chr, unicode, seq, modifiers } => {
+                        let bytes = encode_key_event(
+                            down,
+                            press,
+                            control_key,
+                            chr,
+                            unicode,
+                            seq.as_deref(),
+                            &modifiers,
+                        );
+                        stream.send_frame(&bytes).await?;
+                    }
+                    KernelCommand::Gamepad(payload) => {
+                        let bytes = encode_gamepad_payload(&payload);
+                        stream.send_frame(&bytes).await?;
+                    }
+                    KernelCommand::RefreshVideo(display) => {
+                        let bytes = encode_refresh_video(display);
+                        stream.send_frame(&bytes).await?;
+                    }
+                    KernelCommand::SwitchDisplay(display) => {
+                        let bytes = encode_switch_display(display);
+                        stream.send_frame(&bytes).await?;
+                    }
+                    KernelCommand::Close => {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn authenticate_session(
+    cfg: &ProtocolConfig,
+    stream: &mut ProtocolTcpStream,
+    transport: crate::kernel::TransportKind,
+    secured: bool,
+) -> Result<RemotePeerInfo, ClientError> {
+    let session_id: u64 = rand::random::<u64>().max(1);
+    let mut login_sent = false;
+
+    for _ in 0..16 {
+        let raw = stream
+            .recv_frame_timeout(HANDSHAKE_TIMEOUT)
+            .await?
+            .ok_or(ClientError::Timeout)?;
+        if raw.is_empty() {
+            continue;
+        }
+        let Some(msg) = decode_session_message(&raw, transport, secured) else {
+            continue;
+        };
+        match msg {
+            SessionInbound::Hash(h) => {
+                let digest = compute_password_digest(&cfg.password, &h.salt, &h.challenge);
+                let login = encode_login_request(
+                    &cfg.target,
+                    &digest,
+                    &cfg.client_id,
+                    &cfg.client_name,
+                    session_id,
+                    "0.6.5",
+                    cfg.preferred_codec,
+                    cfg.max_fps,
+                );
+                stream.send_frame(&login).await?;
+                login_sent = true;
+            }
+            SessionInbound::LoginResponse(LoginResultMsg::PeerInfo(pi)) => {
+                return Ok(pi);
+            }
+            SessionInbound::LoginResponse(LoginResultMsg::Error(err)) => {
+                return Err(ClientError::LoginRejected(err));
+            }
+            SessionInbound::TestDelay(td) if !td.from_client => {
+                let echo = encode_test_delay_message(&td);
+                stream.send_frame(&echo).await?;
+            }
+            SessionInbound::CloseReason(reason) => {
+                return Err(ClientError::LoginRejected(reason));
+            }
+            _ => {
+                if !login_sent {
+                    continue;
+                }
+            }
+        }
+    }
+    Err(ClientError::Timeout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_digest_is_deterministic_double_sha256() {
+        let d = compute_password_digest("f5cw6v", "salt123", "chal456");
+        assert_eq!(d.len(), 32);
+        assert_eq!(d, compute_password_digest("f5cw6v", "salt123", "chal456"));
+        assert_ne!(d, compute_password_digest("wrong", "salt123", "chal456"));
+    }
+
+    #[test]
+    fn built_in_signal_key_decodes_to_32_bytes() {
+        let pk = decode_signal_root_key(crate::kernel::DEFAULT_SIGNAL_KEY).unwrap();
+        assert_eq!(pk.len(), 32);
+    }
+}
