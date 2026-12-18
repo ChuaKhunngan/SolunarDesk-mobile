@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/bridge/audio_player_bridge.dart';
 import '../../core/bridge/mobile_core_bridge.dart';
 import '../../core/bridge/video_surface_bridge.dart';
 import '../../core/l10n/app_strings.dart';
@@ -42,8 +43,10 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   ControlOverlayPreset _overlayPreset = ControlOverlayPreset.off;
   bool _editOverlay = false;
   bool _showModifierBar = false;
+  bool _showSoftKeyboard = false;
   bool _muted = false;
   bool _isLandscape = true;
+  bool _peerMetaSynced = false;
 
   int? _textureId;
   String _surfaceMimeType = 'video/hevc';
@@ -54,9 +57,12 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
 
   Offset _cursorNorm = const Offset(0.5, 0.5);
   final ValueNotifier<double> _zoomNotifier = ValueNotifier<double>(1.0);
+  final TextEditingController _imeController = TextEditingController();
+  final FocusNode _imeFocusNode = FocusNode();
+
   SessionTelemetry? _telemetry;
   Timer? _telemetryTimer;
-  Timer? _videoPumpTimer;
+  Timer? _mediaPumpTimer;
 
   @override
   void initState() {
@@ -82,9 +88,9 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
       const Duration(milliseconds: 500),
       (_) => _pollTelemetry(),
     );
-    _videoPumpTimer = Timer.periodic(
+    _mediaPumpTimer = Timer.periodic(
       const Duration(milliseconds: 4),
-      (_) => _pumpVideoFrames(),
+      (_) => _pumpMediaFrames(),
     );
   }
 
@@ -136,9 +142,10 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
     }
   }
 
-  Future<void> _pumpVideoFrames() async {
+  Future<void> _pumpMediaFrames() async {
     if (_surfaceBusy || !mounted) return;
     final bridge = MobileCoreBridge.instance;
+
     for (var i = 0; i < 4; i++) {
       final pkt = bridge.pollVideoFrame(_sessionHandle);
       if (pkt == null) break;
@@ -164,15 +171,30 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
         );
       }
     }
+
+    for (var i = 0; i < 4; i++) {
+      final audio = bridge.pollAudioFrame(_sessionHandle);
+      if (audio == null) break;
+      if (!_muted) {
+        AudioPlayerBridge.submitPacket(
+          data: audio.bytes,
+          sampleRate: audio.sampleRate,
+          channels: audio.channels,
+        );
+      }
+    }
   }
 
   @override
   void dispose() {
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+    _imeController.dispose();
+    _imeFocusNode.dispose();
     _zoomNotifier.dispose();
-    _videoPumpTimer?.cancel();
+    _mediaPumpTimer?.cancel();
     _telemetryTimer?.cancel();
+    AudioPlayerBridge.release();
     if (_textureId != null) {
       VideoSurfaceBridge.releaseSurface(_textureId!);
     }
@@ -183,6 +205,18 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   void _pollTelemetry() {
     final snap = MobileCoreBridge.instance.pollTelemetry(_sessionHandle);
     if (!mounted || snap == null) return;
+
+    if (!_peerMetaSynced && snap.phase == 3) {
+      final meta = MobileCoreBridge.instance.readPeerMeta(_sessionHandle);
+      if (meta != null) {
+        _peerMetaSynced = true;
+        ref.read(hostListProvider.notifier).updatePeerMeta(
+              widget.target,
+              hostname: meta.$1,
+              platform: meta.$2,
+            );
+      }
+    }
 
     if (_textureId != null &&
         snap.displayWidth >= 320 &&
@@ -215,6 +249,47 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
     MobileCoreBridge.instance.refreshVideo(_sessionHandle);
   }
 
+  void _toggleMute() {
+    final next = !_muted;
+    setState(() => _muted = next);
+    AudioPlayerBridge.setMuted(next);
+  }
+
+  void _toggleSoftKeyboard() {
+    final next = !_showSoftKeyboard;
+    setState(() {
+      _showSoftKeyboard = next;
+      if (next) _showModifierBar = false;
+    });
+    if (next) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _imeFocusNode.requestFocus();
+      });
+    } else {
+      _imeFocusNode.unfocus();
+    }
+  }
+
+  void _submitImeText() {
+    final text = _imeController.text;
+    if (text.isEmpty) return;
+    MobileCoreBridge.instance.sendText(_sessionHandle, text);
+    _imeController.clear();
+  }
+
+  void _tapKeyCode(int keyCode) {
+    MobileCoreBridge.instance.sendKey(
+      _sessionHandle,
+      keyCode: keyCode,
+      pressed: true,
+    );
+    MobileCoreBridge.instance.sendKey(
+      _sessionHandle,
+      keyCode: keyCode,
+      pressed: false,
+    );
+  }
+
   String _phaseText(AppStrings s, SessionTelemetry? t) {
     if (t == null) return s.t('state_signaling');
     if (t.lastError.isNotEmpty) return t.lastError;
@@ -236,6 +311,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
 
     return Scaffold(
       backgroundColor: const Color(0xFF0A0D14),
+      resizeToAvoidBottomInset: true,
       body: Stack(
         children: [
           TouchControlSurface(
@@ -482,6 +558,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
             overlayPreset: _overlayPreset,
             editOverlay: _editOverlay,
             showModifierBar: _showModifierBar,
+            showSoftKeyboard: _showSoftKeyboard,
             showHud: _showHud,
             muted: _muted,
             isLandscape: _isLandscape,
@@ -501,10 +578,16 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
                 setState(() => _editOverlay = !_editOverlay);
               }
             },
-            onToggleModifierBar: () =>
-                setState(() => _showModifierBar = !_showModifierBar),
+            onToggleModifierBar: () => setState(() {
+              _showModifierBar = !_showModifierBar;
+              if (_showModifierBar) {
+                _showSoftKeyboard = false;
+                _imeFocusNode.unfocus();
+              }
+            }),
+            onToggleSoftKeyboard: _toggleSoftKeyboard,
             onToggleHud: () => setState(() => _showHud = !_showHud),
-            onToggleMute: () => setState(() => _muted = !_muted),
+            onToggleMute: _toggleMute,
             onToggleOrientation: () =>
                 setState(() => _applyOrientation(landscape: !_isLandscape)),
             onDisconnect: () => Navigator.of(context).pop(),
@@ -539,6 +622,102 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
                       pressed: active,
                     );
                   },
+                ),
+              ),
+            ),
+
+          if (_showSoftKeyboard)
+            Positioned(
+              left: 12,
+              right: 12,
+              bottom: 12,
+              child: SafeArea(
+                top: false,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xE6111622),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: const Color(0xFF26314A)),
+                      ),
+                      child: Row(
+                        children: [
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(
+                              Icons.backspace_outlined,
+                              size: 18,
+                              color: Color(0xFF8E9AB5),
+                            ),
+                            onPressed: () => _tapKeyCode(0x08),
+                          ),
+                          Expanded(
+                            child: TextField(
+                              controller: _imeController,
+                              focusNode: _imeFocusNode,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 14,
+                              ),
+                              textInputAction: TextInputAction.send,
+                              onSubmitted: (_) => _submitImeText(),
+                              decoration: InputDecoration(
+                                isDense: true,
+                                filled: false,
+                                border: InputBorder.none,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
+                                hintText: s.t('type_hint'),
+                                hintStyle: const TextStyle(
+                                  color: Color(0xFF596580),
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(
+                              Icons.keyboard_return_rounded,
+                              size: 18,
+                              color: Color(0xFF8E9AB5),
+                            ),
+                            onPressed: () => _tapKeyCode(0x0D),
+                          ),
+                          FilledButton(
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 6,
+                              ),
+                              minimumSize: const Size(0, 32),
+                            ),
+                            onPressed: _submitImeText,
+                            child: Text(
+                              s.t('send'),
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(
+                              Icons.close_rounded,
+                              size: 18,
+                              color: Color(0xFF8E9AB5),
+                            ),
+                            onPressed: _toggleSoftKeyboard,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
               ),
             ),

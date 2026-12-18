@@ -20,6 +20,7 @@ use crate::slnp_client::SlnpPacketizer;
 use crate::transport::{KeyInput, PointerInput, TransportKind};
 
 const MAX_VIDEO_QUEUE_FRAMES: usize = 8;
+const MAX_AUDIO_QUEUE_FRAMES: usize = 32;
 
 fn shared_runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
@@ -99,8 +100,13 @@ struct LiveSessionState {
     bitrate_mbps: f32,
     displays: Vec<RemoteDisplay>,
     current_display: i32,
+    remote_hostname: String,
+    remote_platform: String,
     last_error: String,
     video_queue: VecDeque<EncodedFrame>,
+    audio_sample_rate: u32,
+    audio_channels: u32,
+    audio_queue: VecDeque<Vec<u8>>,
     window_start: Instant,
     window_frames: u32,
     window_bytes: usize,
@@ -127,8 +133,13 @@ impl LiveSessionState {
             bitrate_mbps: 0.0,
             displays: Vec::new(),
             current_display: 0,
+            remote_hostname: String::new(),
+            remote_platform: String::new(),
             last_error: String::new(),
             video_queue: VecDeque::with_capacity(MAX_VIDEO_QUEUE_FRAMES),
+            audio_sample_rate: 48_000,
+            audio_channels: 2,
+            audio_queue: VecDeque::with_capacity(MAX_AUDIO_QUEUE_FRAMES),
             window_start: Instant::now(),
             window_frames: 0,
             window_bytes: 0,
@@ -167,6 +178,16 @@ impl LiveSessionState {
             }
         }
         self.video_queue.push_back(frame);
+    }
+
+    fn push_audio_frame(&mut self, data: Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
+        if self.audio_queue.len() >= MAX_AUDIO_QUEUE_FRAMES {
+            self.audio_queue.pop_front();
+        }
+        self.audio_queue.push_back(data);
     }
 
     fn telemetry(&self) -> TelemetrySnapshot {
@@ -248,12 +269,28 @@ impl ManagedSession {
                             }
                             ProtoTransport::Relay => TransportKind::Relay,
                         };
+                        guard.remote_hostname = info.hostname;
+                        guard.remote_platform = info.platform;
                         guard.displays = info.displays;
                         guard.current_display = info.current_display;
                         guard.last_error.clear();
                     }
                     KernelEvent::VideoFrame(frame) => {
                         guard.push_video_frame(frame);
+                    }
+                    KernelEvent::AudioFormat {
+                        sample_rate,
+                        channels,
+                    } => {
+                        if sample_rate > 0 {
+                            guard.audio_sample_rate = sample_rate;
+                        }
+                        if channels > 0 {
+                            guard.audio_channels = channels;
+                        }
+                    }
+                    KernelEvent::AudioFrame(data) => {
+                        guard.push_audio_frame(data);
                     }
                     KernelEvent::DelayTelemetry { rtt_ms } => {
                         guard.rtt_ms = rtt_ms as f32;
@@ -266,7 +303,6 @@ impl ManagedSession {
                         guard.last_error = err;
                         guard.phase = SessionPhase::Disconnected;
                     }
-                    KernelEvent::AudioFormat { .. } | KernelEvent::AudioFrame(_) => {}
                 }
             }
             let mut guard = state_bg.lock().expect("session state poisoned");
@@ -283,6 +319,8 @@ impl ManagedSession {
     fn new_offline_stub(spec: ConnectSpec) -> Self {
         let mut st = LiveSessionState::new(spec.scene, spec.direct_ip_only);
         st.phase = SessionPhase::Connected;
+        st.remote_hostname = "studio-host".into();
+        st.remote_platform = "macOS".into();
         st.displays.push(RemoteDisplay {
             x: 0,
             y: 0,
@@ -305,6 +343,7 @@ impl ManagedSession {
         if let Ok(mut guard) = self.state.lock() {
             guard.phase = SessionPhase::Disconnected;
             guard.video_queue.clear();
+            guard.audio_queue.clear();
         }
     }
 }
@@ -415,9 +454,6 @@ impl SessionRegistry {
         };
 
         if let Some(tx) = &session.cmd_tx {
-            // Protocol A MouseEvent mask convention:
-            // low 3 bits = type (0=move, 1=down, 2=up, 3=wheel);
-            // high bits (<< 3) = button mask (1=left, 2=right, 4=wheel/mid).
             if input.wheel_y != 0 {
                 let _ = tx.send(KernelCommand::Mouse {
                     mask: 3, // wheel
@@ -495,6 +531,32 @@ impl SessionRegistry {
         true
     }
 
+    pub fn record_text(&self, id: u64, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let map = self.sessions.lock().expect("session registry poisoned");
+        let Some(session) = map.get(&id) else {
+            return false;
+        };
+        {
+            let mut guard = session.state.lock().expect("session state poisoned");
+            guard.key_events += 1;
+        }
+        if let Some(tx) = &session.cmd_tx {
+            let _ = tx.send(KernelCommand::Key {
+                down: false,
+                press: true,
+                control_key: None,
+                chr: None,
+                unicode: None,
+                seq: Some(text.to_owned()),
+                modifiers: Vec::new(),
+            });
+        }
+        true
+    }
+
     pub fn record_gamepad(&self, id: u64, frame: ControllerFrame) -> bool {
         let map = self.sessions.lock().expect("session registry poisoned");
         let Some(session) = map.get(&id) else {
@@ -515,6 +577,25 @@ impl SessionRegistry {
         let session = map.get(&id)?;
         let mut guard = session.state.lock().expect("session state poisoned");
         guard.video_queue.pop_front()
+    }
+
+    pub fn poll_audio_frame(&self, id: u64) -> Option<(u32, u32, Vec<u8>)> {
+        let map = self.sessions.lock().expect("session registry poisoned");
+        let session = map.get(&id)?;
+        let mut guard = session.state.lock().expect("session state poisoned");
+        let data = guard.audio_queue.pop_front()?;
+        Some((guard.audio_sample_rate, guard.audio_channels, data))
+    }
+
+    pub fn peer_meta(&self, id: u64) -> Option<(String, String)> {
+        let map = self.sessions.lock().expect("session registry poisoned");
+        let session = map.get(&id)?;
+        let guard = session.state.lock().expect("session state poisoned");
+        if guard.remote_hostname.is_empty() && guard.remote_platform.is_empty() {
+            None
+        } else {
+            Some((guard.remote_hostname.clone(), guard.remote_platform.clone()))
+        }
     }
 
     pub fn last_error(&self, id: u64) -> Option<String> {
@@ -582,14 +663,14 @@ mod tests {
 
     #[test]
     fn vk_maps_to_protocol_a_control_keys() {
-        assert_eq!(vk_to_control_key(0x11), Some(4));  // Control
-        assert_eq!(vk_to_control_key(0x12), Some(1));  // Alt
+        assert_eq!(vk_to_control_key(0x11), Some(4)); // Control
+        assert_eq!(vk_to_control_key(0x12), Some(1)); // Alt
         assert_eq!(vk_to_control_key(0x10), Some(29)); // Shift
         assert_eq!(vk_to_control_key(0x5B), Some(23)); // Meta
-        assert_eq!(vk_to_control_key(0x1B), Some(8));  // Escape
+        assert_eq!(vk_to_control_key(0x1B), Some(8)); // Escape
         assert_eq!(vk_to_control_key(0x20), Some(30)); // Space
         assert_eq!(vk_to_control_key(0x74), Some(16)); // F5
-        assert_eq!(vk_to_control_key(0x52), None);     // 'R' stays chr
+        assert_eq!(vk_to_control_key(0x52), None); // 'R' stays chr
     }
 
     #[test]
@@ -607,10 +688,15 @@ mod tests {
         assert_eq!(snap.scene, ScenePreset::Balanced as u8);
         assert_eq!(snap.display_width, 1920);
         assert_eq!(snap.display_height, 1080);
+        assert_eq!(
+            reg.peer_meta(id),
+            Some(("studio-host".into(), "macOS".into()))
+        );
 
         assert!(reg.set_scene(id, ScenePreset::GamingLowLatency));
         let updated = reg.telemetry(id).expect("updated session");
         assert_eq!(updated.scene, ScenePreset::GamingLowLatency as u8);
+        assert!(reg.record_text(id, "hello"));
         assert!(reg.record_gamepad(id, ControllerFrame::default()));
         assert!(reg.close(id));
         assert!(reg.telemetry(id).is_none());

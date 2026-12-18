@@ -1,5 +1,8 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/app_strings.dart';
 
@@ -57,17 +60,50 @@ class HostEndpoint {
   final bool isFavorite;
   final bool directIpOnly;
 
+  String get displayId {
+    final compact = id.replaceAll(RegExp(r'\s+'), '');
+    if (RegExp(r'^\d{9}$').hasMatch(compact)) {
+      return '${compact.substring(0, 3)} ${compact.substring(3, 6)} ${compact.substring(6, 9)}';
+    }
+    return id;
+  }
+
   HostEndpoint copyWith({
     String? alias,
+    String? platform,
     bool? isFavorite,
     bool? directIpOnly,
   }) {
     return HostEndpoint(
       id: id,
       alias: alias ?? this.alias,
-      platform: platform,
+      platform: platform ?? this.platform,
       isFavorite: isFavorite ?? this.isFavorite,
       directIpOnly: directIpOnly ?? this.directIpOnly,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'alias': alias,
+        'platform': platform,
+        'isFavorite': isFavorite,
+        'directIpOnly': directIpOnly,
+      };
+
+  static HostEndpoint? fromJson(Map<String, dynamic> map) {
+    final id = (map['id'] as String?)?.trim() ?? '';
+    if (id.isEmpty) return null;
+    return HostEndpoint(
+      id: id,
+      alias: (map['alias'] as String?)?.trim().isNotEmpty == true
+          ? (map['alias'] as String).trim()
+          : id,
+      platform: (map['platform'] as String?)?.trim().isNotEmpty == true
+          ? (map['platform'] as String).trim()
+          : 'SolunarDesk',
+      isFavorite: map['isFavorite'] == true,
+      directIpOnly: map['directIpOnly'] == true,
     );
   }
 }
@@ -150,61 +186,184 @@ class ViewerSettings {
 }
 
 class ViewerSettingsNotifier extends StateNotifier<ViewerSettings> {
-  ViewerSettingsNotifier() : super(const ViewerSettings());
+  ViewerSettingsNotifier() : super(const ViewerSettings()) {
+    _hydrate();
+  }
 
-  void setThemeMode(ThemeMode mode) => state = state.copyWith(themeMode: mode);
-  void setLanguage(AppLanguage lang) => state = state.copyWith(language: lang);
-  void setDefaultScene(ScenePolicy policy) =>
-      state = state.copyWith(defaultScene: policy);
-  void setTouchMode(TouchInputMode mode) =>
-      state = state.copyWith(touchMode: mode);
-  void setSignalServer(String server) =>
-      state = state.copyWith(signalServer: server.trim());
-  void setPreferPort443Probe(bool enabled) =>
-      state = state.copyWith(preferPort443Probe: enabled);
-  void setShowHudByDefault(bool enabled) =>
-      state = state.copyWith(showHudByDefault: enabled);
-  void setOverlayOpacity(double opacity) =>
-      state = state.copyWith(overlayOpacity: opacity.clamp(0.25, 1.0));
+  static const _kSettingsKey = 'solunardesk.viewer_settings.v1';
+
+  Future<void> _hydrate() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_kSettingsKey);
+      if (raw == null || raw.isEmpty) return;
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      state = ViewerSettings(
+        themeMode: ThemeMode.values[(map['themeMode'] as int? ?? 2)
+            .clamp(0, ThemeMode.values.length - 1)],
+        language: AppLanguage.values[(map['language'] as int? ?? 1)
+            .clamp(0, AppLanguage.values.length - 1)],
+        defaultScene: ScenePolicy.fromWire(map['defaultScene'] as int? ?? 2),
+        touchMode: TouchInputMode.values[(map['touchMode'] as int? ?? 0)
+            .clamp(0, TouchInputMode.values.length - 1)],
+        signalServer: (map['signalServer'] as String?) ?? '',
+        preferPort443Probe: map['preferPort443Probe'] as bool? ?? true,
+        showHudByDefault: map['showHudByDefault'] as bool? ?? true,
+        overlayOpacity:
+            ((map['overlayOpacity'] as num?)?.toDouble() ?? 0.72).clamp(0.25, 1.0),
+      );
+    } catch (_) {
+      // Safe fallback in headless tests.
+    }
+  }
+
+  Future<void> _persist() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _kSettingsKey,
+        jsonEncode({
+          'themeMode': state.themeMode.index,
+          'language': state.language.index,
+          'defaultScene': state.defaultScene.wireCode,
+          'touchMode': state.touchMode.index,
+          'signalServer': state.signalServer,
+          'preferPort443Probe': state.preferPort443Probe,
+          'showHudByDefault': state.showHudByDefault,
+          'overlayOpacity': state.overlayOpacity,
+        }),
+      );
+    } catch (_) {}
+  }
+
+  void setThemeMode(ThemeMode mode) {
+    state = state.copyWith(themeMode: mode);
+    _persist();
+  }
+
+  void setLanguage(AppLanguage lang) {
+    state = state.copyWith(language: lang);
+    _persist();
+  }
+
+  void setDefaultScene(ScenePolicy policy) {
+    state = state.copyWith(defaultScene: policy);
+    _persist();
+  }
+
+  void setTouchMode(TouchInputMode mode) {
+    state = state.copyWith(touchMode: mode);
+    _persist();
+  }
+
+  void setSignalServer(String server) {
+    state = state.copyWith(signalServer: server.trim());
+    _persist();
+  }
+
+  void setPreferPort443Probe(bool enabled) {
+    state = state.copyWith(preferPort443Probe: enabled);
+    _persist();
+  }
+
+  void setShowHudByDefault(bool enabled) {
+    state = state.copyWith(showHudByDefault: enabled);
+    _persist();
+  }
+
+  void setOverlayOpacity(double opacity) {
+    state = state.copyWith(overlayOpacity: opacity.clamp(0.25, 1.0));
+    _persist();
+  }
 }
 
 class HostListNotifier extends StateNotifier<List<HostEndpoint>> {
-  HostListNotifier()
-      : super(const [
-          HostEndpoint(
-            id: '192.168.1.100',
-            alias: 'Studio PC',
-            platform: 'Windows x64',
-            isFavorite: true,
-            directIpOnly: true,
-          ),
-          HostEndpoint(
-            id: '882 419 305',
-            alias: 'MacBook Pro',
-            platform: 'macOS arm64',
-            isFavorite: false,
-            directIpOnly: false,
-          ),
-        ]);
+  HostListNotifier() : super(const []) {
+    _hydrate();
+  }
+
+  static const _kHostsKey = 'solunardesk.recent_hosts.v1';
+
+  static String _normalizeId(String raw) {
+    final trimmed = raw.trim();
+    final digits = trimmed.replaceAll(RegExp(r'\s+'), '');
+    if (RegExp(r'^\d{6,12}$').hasMatch(digits)) return digits;
+    return trimmed;
+  }
+
+  Future<void> _hydrate() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_kHostsKey);
+      if (raw == null || raw.isEmpty) return;
+      final list = jsonDecode(raw) as List<dynamic>;
+      final parsed = <HostEndpoint>[];
+      for (final item in list) {
+        if (item is Map<String, dynamic>) {
+          final host = HostEndpoint.fromJson(item);
+          if (host != null) parsed.add(host);
+        }
+      }
+      if (parsed.isNotEmpty) {
+        state = parsed;
+      }
+    } catch (_) {
+      // Safe fallback in headless tests.
+    }
+  }
+
+  Future<void> _persist() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _kHostsKey,
+        jsonEncode([for (final h in state) h.toJson()]),
+      );
+    } catch (_) {}
+  }
 
   void recordConnection(String target, {bool directIpOnly = false}) {
-    final cleaned = target.trim();
-    if (cleaned.isEmpty) return;
-    final idx = state.indexWhere((e) => e.id == cleaned);
+    final id = _normalizeId(target);
+    if (id.isEmpty) return;
+    final idx = state.indexWhere((e) => e.id == id);
     if (idx >= 0) {
-      final existing = state[idx];
-      state = [existing, ...state.where((e) => e.id != cleaned)];
+      final existing = state[idx].copyWith(directIpOnly: directIpOnly);
+      state = [existing, ...state.where((e) => e.id != id)];
+      _persist();
       return;
     }
+    final newHost = HostEndpoint(
+      id: id,
+      alias: id,
+      platform: 'SolunarDesk',
+      directIpOnly: directIpOnly,
+    );
+    state = [newHost, ...state].take(20).toList();
+    _persist();
+  }
+
+  void updatePeerMeta(String target, {String? hostname, String? platform}) {
+    final id = _normalizeId(target);
+    if (id.isEmpty) return;
+    final cleanHost = hostname?.trim() ?? '';
+    final cleanPlat = platform?.trim() ?? '';
+    if (cleanHost.isEmpty && cleanPlat.isEmpty) return;
+
+    var changed = false;
     state = [
-      HostEndpoint(
-        id: cleaned,
-        alias: cleaned,
-        platform: 'SolunarDesk',
-        directIpOnly: directIpOnly,
-      ),
-      ...state,
+      for (final item in state)
+        if (item.id == id)
+          () {
+            changed = true;
+            return item.copyWith(
+              alias: cleanHost.isNotEmpty ? cleanHost : item.alias,
+              platform: cleanPlat.isNotEmpty ? cleanPlat : item.platform,
+            );
+          }()
+        else
+          item,
     ];
+    if (changed) _persist();
   }
 
   void toggleFavorite(String id) {
@@ -215,6 +374,12 @@ class HostListNotifier extends StateNotifier<List<HostEndpoint>> {
         else
           item,
     ];
+    _persist();
+  }
+
+  void removeHost(String id) {
+    state = state.where((item) => item.id != id).toList();
+    _persist();
   }
 }
 

@@ -9,9 +9,11 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     companion object {
         private const val VIDEO_CHANNEL = "com.solunardesk.mobile/video_surface"
+        private const val AUDIO_CHANNEL = "com.solunardesk.mobile/audio_player"
     }
 
     private var videoRegistry: VideoDecoderRegistry? = null
+    private var audioPlayer: AudioDecoderPlayer? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -21,7 +23,9 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val registry = VideoDecoderRegistry(flutterEngine.renderer)
+        val audio = AudioDecoderPlayer()
         videoRegistry = registry
+        audioPlayer = audio
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, VIDEO_CHANNEL)
             .setMethodCallHandler { call, result ->
@@ -62,9 +66,37 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, AUDIO_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "submitPacket" -> {
+                        val data = call.argument<ByteArray>("data")
+                        val sampleRate = call.argument<Int>("sampleRate") ?: 48_000
+                        val channels = call.argument<Int>("channels") ?: 2
+                        if (data == null) {
+                            result.success(false)
+                        } else {
+                            result.success(audio.submitPacket(data, sampleRate, channels))
+                        }
+                    }
+                    "setMuted" -> {
+                        val muted = call.argument<Boolean>("muted") ?: false
+                        audio.setMuted(muted)
+                        result.success(true)
+                    }
+                    "release" -> {
+                        audio.release()
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
     }
 
     override fun onDestroy() {
+        audioPlayer?.release()
+        audioPlayer = null
         videoRegistry?.releaseAll()
         videoRegistry = null
         super.onDestroy()

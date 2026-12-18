@@ -64,6 +64,19 @@ final class _NativeVideoFrame extends ffi.Struct {
   external int dataLen;
 }
 
+final class _NativeAudioFrame extends ffi.Struct {
+  @ffi.Uint32()
+  external int sampleRate;
+
+  @ffi.Uint32()
+  external int channels;
+
+  external ffi.Pointer<ffi.Uint8> dataPtr;
+
+  @ffi.Size()
+  external int dataLen;
+}
+
 class EncodedVideoPacket {
   const EncodedVideoPacket({
     required this.mimeType,
@@ -77,6 +90,18 @@ class EncodedVideoPacket {
   final bool keyframe;
   final int display;
   final int ptsUs;
+  final Uint8List bytes;
+}
+
+class EncodedAudioPacket {
+  const EncodedAudioPacket({
+    required this.sampleRate,
+    required this.channels,
+    required this.bytes,
+  });
+
+  final int sampleRate;
+  final int channels;
   final Uint8List bytes;
 }
 
@@ -124,6 +149,9 @@ typedef _SendKeyNative = ffi.Bool Function(
 );
 typedef _SendKeyDart = bool Function(int, int, bool, int);
 
+typedef _SendTextNative = ffi.Bool Function(ffi.Uint64, ffi.Pointer<Utf8>);
+typedef _SendTextDart = bool Function(int, ffi.Pointer<Utf8>);
+
 typedef _SendGamepadNative = ffi.Bool Function(
   ffi.Uint64,
   ffi.Uint8,
@@ -161,12 +189,24 @@ typedef _FreeVideoNative = ffi.Void Function(
 );
 typedef _FreeVideoDart = void Function(ffi.Pointer<ffi.Uint8>, int);
 
-typedef _LastErrorNative = ffi.Size Function(
+typedef _PollAudioNative = ffi.Bool Function(
+  ffi.Uint64,
+  ffi.Pointer<_NativeAudioFrame>,
+);
+typedef _PollAudioDart = bool Function(int, ffi.Pointer<_NativeAudioFrame>);
+
+typedef _FreeAudioNative = ffi.Void Function(
+  ffi.Pointer<ffi.Uint8>,
+  ffi.Size,
+);
+typedef _FreeAudioDart = void Function(ffi.Pointer<ffi.Uint8>, int);
+
+typedef _ReadStringBufNative = ffi.Size Function(
   ffi.Uint64,
   ffi.Pointer<ffi.Uint8>,
   ffi.Size,
 );
-typedef _LastErrorDart = int Function(int, ffi.Pointer<ffi.Uint8>, int);
+typedef _ReadStringBufDart = int Function(int, ffi.Pointer<ffi.Uint8>, int);
 
 typedef _TelemetryNative = ffi.Bool Function(
   ffi.Uint64,
@@ -189,10 +229,14 @@ class MobileCoreBridge {
   _RefreshVideoDart? _refreshVideo;
   _SendPointerDart? _sendPointer;
   _SendKeyDart? _sendKey;
+  _SendTextDart? _sendText;
   _SendGamepadDart? _sendGamepad;
   _PollVideoDart? _pollVideo;
   _FreeVideoDart? _freeVideo;
-  _LastErrorDart? _lastError;
+  _PollAudioDart? _pollAudio;
+  _FreeAudioDart? _freeAudio;
+  _ReadStringBufDart? _peerMeta;
+  _ReadStringBufDart? _lastError;
   _TelemetryDart? _telemetry;
 
   final Map<int, _MockState> _mockSessions = {};
@@ -227,6 +271,9 @@ class MobileCoreBridge {
       _sendKey = lib.lookupFunction<_SendKeyNative, _SendKeyDart>(
         'sm_session_send_key',
       );
+      _sendText = lib.lookupFunction<_SendTextNative, _SendTextDart>(
+        'sm_session_send_text',
+      );
       _sendGamepad = lib.lookupFunction<_SendGamepadNative, _SendGamepadDart>(
         'sm_session_send_gamepad',
       );
@@ -236,7 +283,16 @@ class MobileCoreBridge {
       _freeVideo = lib.lookupFunction<_FreeVideoNative, _FreeVideoDart>(
         'sm_video_frame_free',
       );
-      _lastError = lib.lookupFunction<_LastErrorNative, _LastErrorDart>(
+      _pollAudio = lib.lookupFunction<_PollAudioNative, _PollAudioDart>(
+        'sm_session_poll_audio',
+      );
+      _freeAudio = lib.lookupFunction<_FreeAudioNative, _FreeAudioDart>(
+        'sm_audio_frame_free',
+      );
+      _peerMeta = lib.lookupFunction<_ReadStringBufNative, _ReadStringBufDart>(
+        'sm_session_peer_meta',
+      );
+      _lastError = lib.lookupFunction<_ReadStringBufNative, _ReadStringBufDart>(
         'sm_session_last_error',
       );
       _telemetry = lib.lookupFunction<_TelemetryNative, _TelemetryDart>(
@@ -332,6 +388,16 @@ class MobileCoreBridge {
     }
   }
 
+  void sendText(int handle, String text) {
+    if (text.isEmpty || !_nativeReady || _sendText == null) return;
+    final ptr = text.toNativeUtf8();
+    try {
+      _sendText!(handle, ptr);
+    } finally {
+      malloc.free(ptr);
+    }
+  }
+
   void sendGamepad(
     int handle, {
     int slot = 0,
@@ -390,6 +456,45 @@ class MobileCoreBridge {
       );
     } finally {
       calloc.free(framePtr);
+    }
+  }
+
+  EncodedAudioPacket? pollAudioFrame(int handle) {
+    if (!_nativeReady || _pollAudio == null || _freeAudio == null) {
+      return null;
+    }
+    final framePtr = calloc<_NativeAudioFrame>();
+    try {
+      if (!_pollAudio!(handle, framePtr)) return null;
+      final raw = framePtr.ref;
+      if (raw.dataPtr == ffi.nullptr || raw.dataLen == 0) {
+        return null;
+      }
+      final bytes = Uint8List.fromList(raw.dataPtr.asTypedList(raw.dataLen));
+      _freeAudio!(raw.dataPtr, raw.dataLen);
+      return EncodedAudioPacket(
+        sampleRate: raw.sampleRate,
+        channels: raw.channels,
+        bytes: bytes,
+      );
+    } finally {
+      calloc.free(framePtr);
+    }
+  }
+
+  (String hostname, String platform)? readPeerMeta(int handle) {
+    if (!_nativeReady || _peerMeta == null) return null;
+    const cap = 256;
+    final buf = calloc<ffi.Uint8>(cap);
+    try {
+      final len = _peerMeta!(handle, buf, cap);
+      if (len <= 0) return null;
+      final raw = utf8.decode(buf.asTypedList(len), allowMalformed: true);
+      final sep = raw.indexOf('|');
+      if (sep < 0) return (raw, '');
+      return (raw.substring(0, sep), raw.substring(sep + 1));
+    } finally {
+      calloc.free(buf);
     }
   }
 

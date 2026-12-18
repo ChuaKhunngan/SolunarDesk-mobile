@@ -308,9 +308,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         ],
       ),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 10, 16, 28),
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 36),
         children: [
-          // Hero Connect Card with Desktop Obsidian + Indigo Ambient Sheen
           Container(
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(20),
@@ -471,7 +470,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           ),
           const SizedBox(height: 20),
 
-          // Desktop-matched Segmented Tabs: Recent | Favorites
           Container(
             padding: const EdgeInsets.all(4),
             decoration: BoxDecoration(
@@ -505,7 +503,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
           if (displayed.isEmpty)
             Container(
-              padding: const EdgeInsets.symmetric(vertical: 36, horizontal: 20),
+              padding: const EdgeInsets.symmetric(vertical: 42, horizontal: 20),
               decoration: BoxDecoration(
                 color: p.surface,
                 borderRadius: BorderRadius.circular(18),
@@ -513,9 +511,23 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               ),
               child: Column(
                 children: [
-                  Icon(Icons.desktop_windows_outlined,
-                      size: 32, color: p.placeholder),
-                  const SizedBox(height: 10),
+                  Container(
+                    width: 48,
+                    height: 48,
+                    decoration: BoxDecoration(
+                      color: p.surfaceElevated,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: p.border),
+                    ),
+                    child: Icon(
+                      _listTab == 0
+                          ? Icons.desktop_windows_outlined
+                          : Icons.star_border_rounded,
+                      size: 24,
+                      color: p.placeholder,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
                   Text(
                     _listTab == 0
                         ? s.t('empty_recent')
@@ -536,6 +548,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 onConnect: () => _promptPasswordAndLaunch(host),
                 onToggleFavorite: () =>
                     ref.read(hostListProvider.notifier).toggleFavorite(host.id),
+                onRemove: () =>
+                    ref.read(hostListProvider.notifier).removeHost(host.id),
               ),
         ],
       ),
@@ -717,27 +731,54 @@ class _HostCard extends StatelessWidget {
     required this.host,
     required this.onConnect,
     required this.onToggleFavorite,
+    required this.onRemove,
   });
 
   final HostEndpoint host;
   final VoidCallback onConnect;
   final VoidCallback onToggleFavorite;
+  final VoidCallback onRemove;
 
   IconData _platformIcon(String platform) {
     final lower = platform.toLowerCase();
     if (lower.contains('mac')) return Icons.laptop_mac_rounded;
     if (lower.contains('win')) return Icons.desktop_windows_rounded;
+    if (lower.contains('linux')) return Icons.terminal_rounded;
     return Icons.computer_rounded;
   }
 
   @override
   Widget build(BuildContext context) {
     final p = SolunarPalette.of(context);
+    final s = AppStringsScope.of(context);
+    final title = host.alias != host.id ? host.alias : host.displayId;
+    final subtitle = host.alias != host.id
+        ? '${host.displayId} · ${host.platform}'
+        : host.platform;
+
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: InkWell(
         borderRadius: BorderRadius.circular(16),
         onTap: onConnect,
+        onLongPress: () {
+          showModalBottomSheet<void>(
+            context: context,
+            builder: (ctx) => SafeArea(
+              child: ListTile(
+                leading: Icon(Icons.delete_outline_rounded, color: p.err),
+                title: Text(
+                  s.t('remove'),
+                  style: TextStyle(color: p.err, fontWeight: FontWeight.w600),
+                ),
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  onRemove();
+                },
+              ),
+            ),
+          );
+        },
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
           decoration: BoxDecoration(
@@ -767,7 +808,9 @@ class _HostCard extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      host.alias,
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         color: p.text,
                         fontSize: 14,
@@ -776,7 +819,9 @@ class _HostCard extends StatelessWidget {
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      '${host.id} · ${host.platform}',
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         color: p.muted,
                         fontSize: 12,

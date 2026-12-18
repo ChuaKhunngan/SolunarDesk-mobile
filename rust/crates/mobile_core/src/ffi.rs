@@ -20,9 +20,17 @@ pub struct NativeVideoFrame {
     pub data_len: usize,
 }
 
+#[repr(C)]
+pub struct NativeAudioFrame {
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub data_ptr: *mut u8,
+    pub data_len: usize,
+}
+
 #[no_mangle]
 pub extern "C" fn sm_core_version() -> u32 {
-    0x0002_0100 // v0.2.1 (Protocol A kernelized)
+    0x0002_0200 // v0.2.2 (Protocol A kernelized + Opus audio + IME text)
 }
 
 /// Opens a viewer session and returns a non-zero session handle (0 on invalid input).
@@ -130,6 +138,24 @@ pub extern "C" fn sm_session_send_key(
     )
 }
 
+/// Sends a UTF-8 text sequence (from mobile soft keyboard / IME) to the remote host.
+///
+/// # Safety
+/// `text_utf8` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn sm_session_send_text(
+    handle: u64,
+    text_utf8: *const c_char,
+) -> bool {
+    if text_utf8.is_null() {
+        return false;
+    }
+    let Ok(text) = CStr::from_ptr(text_utf8).to_str() else {
+        return false;
+    };
+    SessionRegistry::global().record_text(handle, text)
+}
+
 #[no_mangle]
 pub extern "C" fn sm_session_send_gamepad(
     handle: u64,
@@ -208,6 +234,73 @@ pub unsafe extern "C" fn sm_video_frame_free(data_ptr: *mut u8, data_len: usize)
     }
     let slice = std::ptr::slice_from_raw_parts_mut(data_ptr, data_len);
     drop(Box::from_raw(slice));
+}
+
+/// Pops the next encoded Opus audio packet from the session's bounded queue.
+/// Caller must release `data_ptr` via `sm_audio_frame_free(data_ptr, data_len)`.
+///
+/// # Safety
+/// `out_frame` must be a valid writable pointer to `NativeAudioFrame`.
+#[no_mangle]
+pub unsafe extern "C" fn sm_session_poll_audio(
+    handle: u64,
+    out_frame: *mut NativeAudioFrame,
+) -> bool {
+    if out_frame.is_null() {
+        return false;
+    }
+    let Some((sample_rate, channels, data)) = SessionRegistry::global().poll_audio_frame(handle)
+    else {
+        return false;
+    };
+    let boxed: Box<[u8]> = data.into_boxed_slice();
+    let len = boxed.len();
+    let ptr = Box::into_raw(boxed) as *mut u8;
+    *out_frame = NativeAudioFrame {
+        sample_rate,
+        channels,
+        data_ptr: ptr,
+        data_len: len,
+    };
+    true
+}
+
+/// Frees an audio packet buffer previously returned by `sm_session_poll_audio`.
+///
+/// # Safety
+/// `data_ptr` and `data_len` must come from a prior `sm_session_poll_audio` call.
+#[no_mangle]
+pub unsafe extern "C" fn sm_audio_frame_free(data_ptr: *mut u8, data_len: usize) {
+    if data_ptr.is_null() {
+        return;
+    }
+    let slice = std::ptr::slice_from_raw_parts_mut(data_ptr, data_len);
+    drop(Box::from_raw(slice));
+}
+
+/// Copies `"hostname|platform"` UTF-8 into `buf` (NUL-terminated) and returns byte length.
+///
+/// # Safety
+/// `buf` must point to at least `buf_len` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sm_session_peer_meta(
+    handle: u64,
+    buf: *mut u8,
+    buf_len: usize,
+) -> usize {
+    if buf.is_null() || buf_len == 0 {
+        return 0;
+    }
+    let Some((hostname, platform)) = SessionRegistry::global().peer_meta(handle) else {
+        *buf = 0;
+        return 0;
+    };
+    let combined = format!("{hostname}|{platform}");
+    let bytes = combined.as_bytes();
+    let copy_len = bytes.len().min(buf_len - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, copy_len);
+    *buf.add(copy_len) = 0;
+    copy_len
 }
 
 /// Copies the latest UTF-8 error message into `buf` (NUL-terminated) and returns byte length.

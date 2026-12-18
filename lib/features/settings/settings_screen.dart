@@ -50,8 +50,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         ),
       ),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 44),
         children: [
+          _SectionHeading(label: s.t('appearance')),
           _SettingsCard(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -65,32 +66,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ),
                 ),
                 const SizedBox(height: 10),
-                SizedBox(
-                  width: double.infinity,
-                  child: SegmentedButton<ThemeMode>(
-                    showSelectedIcon: false,
-                    segments: [
-                      ButtonSegment(
-                        value: ThemeMode.dark,
-                        label: Text(s.t('theme_dark')),
-                      ),
-                      ButtonSegment(
-                        value: ThemeMode.light,
-                        label: Text(s.t('theme_light')),
-                      ),
-                      ButtonSegment(
-                        value: ThemeMode.system,
-                        label: Text(s.t('theme_system')),
-                      ),
-                    ],
-                    selected: {settings.themeMode},
-                    onSelectionChanged: (sel) =>
-                        notifier.setThemeMode(sel.first),
-                  ),
+                _ObsidianThemeBar(
+                  selected: settings.themeMode,
+                  onSelected: notifier.setThemeMode,
                 ),
                 const SizedBox(height: 14),
                 Divider(height: 1, color: p.border),
-                const SizedBox(height: 6),
+                const SizedBox(height: 4),
                 Row(
                   children: [
                     Text(
@@ -125,7 +107,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ],
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 16),
+          _SectionHeading(label: s.t('streaming_controls')),
           _SettingsCard(
             padding: EdgeInsets.zero,
             child: Column(
@@ -141,7 +124,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ),
                   subtitle: Text(
                     settings.defaultScene.spec,
-                    style: TextStyle(color: p.muted, fontSize: 11),
+                    style: TextStyle(
+                      color: p.muted,
+                      fontSize: 11,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
                   ),
                   trailing: DropdownButton<ScenePolicy>(
                     value: settings.defaultScene,
@@ -246,20 +233,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ],
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 16),
+          _SectionHeading(label: s.t('network')),
           _SettingsCard(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  s.t('network'),
-                  style: TextStyle(
-                    color: p.muted,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 10),
                 TextField(
                   controller: _serverController,
                   onChanged: notifier.setSignalServer,
@@ -288,7 +267,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ],
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 16),
           _SettingsCard(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
             child: Row(
@@ -296,7 +275,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 const SolunarBrandMark(size: 26),
                 const SizedBox(width: 12),
                 Text(
-                  '${s.t('brand')} v0.2.1',
+                  '${s.t('brand')} v0.2.2',
                   style: TextStyle(
                     color: p.text,
                     fontSize: 14,
@@ -326,6 +305,101 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ],
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SectionHeading extends StatelessWidget {
+  const _SectionHeading({required this.label});
+
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = SolunarPalette.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(left: 4, bottom: 8),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: p.muted,
+          fontSize: 12,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 0.4,
+        ),
+      ),
+    );
+  }
+}
+
+class _ObsidianThemeBar extends StatelessWidget {
+  const _ObsidianThemeBar({
+    required this.selected,
+    required this.onSelected,
+  });
+
+  final ThemeMode selected;
+  final ValueChanged<ThemeMode> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = AppStringsScope.of(context);
+    final p = SolunarPalette.of(context);
+    final items = <(ThemeMode, String, IconData)>[
+      (ThemeMode.dark, s.t('theme_dark'), Icons.dark_mode_outlined),
+      (ThemeMode.light, s.t('theme_light'), Icons.light_mode_outlined),
+      (ThemeMode.system, s.t('theme_system'), Icons.contrast_rounded),
+    ];
+
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: p.bg,
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(color: p.border),
+      ),
+      child: Row(
+        children: [
+          for (final (mode, label, icon) in items)
+            Expanded(
+              child: InkWell(
+                borderRadius: BorderRadius.circular(9),
+                onTap: () => onSelected(mode),
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 160),
+                  padding: const EdgeInsets.symmetric(vertical: 9),
+                  decoration: BoxDecoration(
+                    gradient: mode == selected
+                        ? LinearGradient(colors: [p.primary, p.primaryEnd])
+                        : null,
+                    borderRadius: BorderRadius.circular(9),
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        icon,
+                        size: 15,
+                        color: mode == selected ? Colors.white : p.muted,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        label,
+                        style: TextStyle(
+                          color: mode == selected ? Colors.white : p.muted,
+                          fontSize: 12,
+                          fontWeight: mode == selected
+                              ? FontWeight.w700
+                              : FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
         ],
       ),
     );

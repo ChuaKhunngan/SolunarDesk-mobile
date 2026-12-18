@@ -14,6 +14,7 @@ class FloatingSessionDock extends StatefulWidget {
     required this.overlayPreset,
     required this.editOverlay,
     required this.showModifierBar,
+    required this.showSoftKeyboard,
     required this.showHud,
     required this.muted,
     required this.isLandscape,
@@ -22,6 +23,7 @@ class FloatingSessionDock extends StatefulWidget {
     required this.onOverlayPresetChanged,
     required this.onToggleEditOverlay,
     required this.onToggleModifierBar,
+    required this.onToggleSoftKeyboard,
     required this.onToggleHud,
     required this.onToggleMute,
     required this.onToggleOrientation,
@@ -33,6 +35,7 @@ class FloatingSessionDock extends StatefulWidget {
   final ControlOverlayPreset overlayPreset;
   final bool editOverlay;
   final bool showModifierBar;
+  final bool showSoftKeyboard;
   final bool showHud;
   final bool muted;
   final bool isLandscape;
@@ -42,6 +45,7 @@ class FloatingSessionDock extends StatefulWidget {
   final ValueChanged<ControlOverlayPreset> onOverlayPresetChanged;
   final VoidCallback onToggleEditOverlay;
   final VoidCallback onToggleModifierBar;
+  final VoidCallback onToggleSoftKeyboard;
   final VoidCallback onToggleHud;
   final VoidCallback onToggleMute;
   final VoidCallback onToggleOrientation;
@@ -115,7 +119,7 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
                 child: BackdropFilter(
                   filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
                   child: Container(
-                    width: 288,
+                    width: 300,
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
                       color: const Color(0xE0111622),
@@ -176,14 +180,22 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
                             _iconAction(
+                              Icons.keyboard_alt_outlined,
+                              active: widget.showSoftKeyboard,
+                              onTap: () {
+                                setState(() => _expanded = false);
+                                widget.onToggleSoftKeyboard();
+                              },
+                            ),
+                            _iconAction(
+                              Icons.keyboard_command_key_rounded,
+                              active: widget.showModifierBar,
+                              onTap: widget.onToggleModifierBar,
+                            ),
+                            _iconAction(
                               Icons.screen_rotation_rounded,
                               active: widget.isLandscape,
                               onTap: widget.onToggleOrientation,
-                            ),
-                            _iconAction(
-                              Icons.keyboard_outlined,
-                              active: widget.showModifierBar,
-                              onTap: widget.onToggleModifierBar,
                             ),
                             _iconAction(
                               Icons.open_with_rounded,
@@ -282,8 +294,8 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
       borderRadius: BorderRadius.circular(10),
       onTap: onTap,
       child: Container(
-        width: 40,
-        height: 36,
+        width: 34,
+        height: 34,
         decoration: BoxDecoration(
           color: bg,
           borderRadius: BorderRadius.circular(10),
@@ -295,7 +307,7 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
                     : const Color(0xFF26314A),
           ),
         ),
-        child: Icon(icon, color: fg, size: 18),
+        child: Icon(icon, color: fg, size: 16),
       ),
     );
   }
