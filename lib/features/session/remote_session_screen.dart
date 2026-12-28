@@ -42,6 +42,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   late bool _showHud;
   ControlOverlayPreset _overlayPreset = ControlOverlayPreset.off;
   bool _editOverlay = false;
+  int _overlayResetVersion = 0;
   bool _showModifierBar = false;
   bool _showSoftKeyboard = false;
   bool _muted = false;
@@ -75,13 +76,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
     _touchMode = settings.touchMode;
     _showHud = settings.showHudByDefault;
 
-    _sessionHandle = MobileCoreBridge.instance.openSession(
-      target: widget.target,
-      password: widget.password,
-      signalServer: settings.signalServer,
-      scene: _scene,
-      directIpOnly: widget.directIpOnly,
-    );
+    _openNativeSession();
     _initVideoSurface();
     _pollTelemetry();
     _telemetryTimer = Timer.periodic(
@@ -92,6 +87,29 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
       const Duration(milliseconds: 4),
       (_) => _pumpMediaFrames(),
     );
+  }
+
+  void _openNativeSession() {
+    final settings = ref.read(viewerSettingsProvider);
+    _peerMetaSynced = false;
+    _sessionHandle = MobileCoreBridge.instance.openSession(
+      target: widget.target,
+      password: widget.password,
+      signalServer: settings.signalServer,
+      scene: _scene,
+      directIpOnly: widget.directIpOnly,
+    );
+  }
+
+  void _reconnect() {
+    HapticFeedback.mediumImpact();
+    MobileCoreBridge.instance.closeSession(_sessionHandle);
+    setState(() {
+      _receivedVideo = false;
+      _telemetry = null;
+    });
+    _openNativeSession();
+    _pollTelemetry();
   }
 
   void _applyOrientation({required bool landscape}) {
@@ -277,6 +295,14 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
     _imeController.clear();
   }
 
+  Future<void> _pasteClipboardToRemote() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text ?? '';
+    if (text.isEmpty) return;
+    HapticFeedback.lightImpact();
+    MobileCoreBridge.instance.sendText(_sessionHandle, text);
+  }
+
   void _tapKeyCode(int keyCode) {
     MobileCoreBridge.instance.sendKey(
       _sessionHandle,
@@ -308,6 +334,8 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
     final s = AppStringsScope.of(context);
     final t = _telemetry;
     final contentAr = _surfaceWidth / (_surfaceHeight > 0 ? _surfaceHeight : 1);
+    final isDisconnectedOrError =
+        t != null && (t.phase == 5 || t.lastError.isNotEmpty);
 
     return Scaffold(
       backgroundColor: const Color(0xFF0A0D14),
@@ -320,6 +348,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
             contentAspectRatio: contentAr,
             zoomNotifier: _zoomNotifier,
             onCursorChanged: (next) => setState(() => _cursorNorm = next),
+            onThreeFingerTap: _toggleSoftKeyboard,
             onPointerAction: ({
               required double normX,
               required double normY,
@@ -350,38 +379,87 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
                       ),
                     ),
                     child: Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (t != null && t.lastError.isNotEmpty)
-                            const Icon(
-                              Icons.error_outline_rounded,
-                              size: 46,
-                              color: Color(0xFFFF7575),
-                            )
-                          else
-                            const SolunarBrandMark(size: 52),
-                          const SizedBox(height: 14),
-                          Text(
-                            widget.target,
-                            style: const TextStyle(
-                              color: Color(0xFFF3F6FC),
-                              fontSize: 18,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: 0.6,
-                              fontFeatures: [FontFeature.tabularFigures()],
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (isDisconnectedOrError)
+                              Container(
+                                width: 56,
+                                height: 56,
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF3A1A20),
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: const Color(0xFF6B2832),
+                                  ),
+                                ),
+                                child: const Icon(
+                                  Icons.link_off_rounded,
+                                  size: 28,
+                                  color: Color(0xFFFF7575),
+                                ),
+                              )
+                            else
+                              const SolunarBrandMark(size: 52),
+                            const SizedBox(height: 14),
+                            Text(
+                              widget.target,
+                              style: const TextStyle(
+                                color: Color(0xFFF3F6FC),
+                                fontSize: 18,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 0.6,
+                                fontFeatures: [FontFeature.tabularFigures()],
+                              ),
                             ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            _phaseText(s, t),
-                            style: const TextStyle(
-                              color: Color(0xFF8E9AB5),
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500,
+                            const SizedBox(height: 6),
+                            Text(
+                              _phaseText(s, t),
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: Color(0xFF8E9AB5),
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                              ),
                             ),
-                          ),
-                        ],
+                            const SizedBox(height: 18),
+                            if (isDisconnectedOrError)
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  OutlinedButton.icon(
+                                    onPressed: () =>
+                                        Navigator.of(context).pop(),
+                                    icon: const Icon(
+                                      Icons.arrow_back_rounded,
+                                      size: 16,
+                                    ),
+                                    label: Text(s.t('back')),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  FilledButton.icon(
+                                    onPressed: _reconnect,
+                                    icon: const Icon(
+                                      Icons.refresh_rounded,
+                                      size: 16,
+                                    ),
+                                    label: Text(s.t('reconnect')),
+                                  ),
+                                ],
+                              )
+                            else
+                              const SizedBox(
+                                width: 120,
+                                child: LinearProgressIndicator(
+                                  minHeight: 2.5,
+                                  backgroundColor: Color(0xFF1E2638),
+                                  color: Color(0xFF6E6BFF),
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -391,6 +469,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
             preset: _overlayPreset,
             editMode: _editOverlay,
             opacity: settings.overlayOpacity,
+            resetVersion: _overlayResetVersion,
             onKeyChanged: (code, pressed) {
               MobileCoreBridge.instance.sendKey(
                 _sessionHandle,
@@ -543,10 +622,25 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
               right: 0,
               child: SafeArea(
                 child: Center(
-                  child: FilledButton.icon(
-                    onPressed: () => setState(() => _editOverlay = false),
-                    icon: const Icon(Icons.check_rounded, size: 18),
-                    label: Text(s.t('done')),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          backgroundColor: const Color(0xD8111622),
+                        ),
+                        onPressed: () =>
+                            setState(() => _overlayResetVersion++),
+                        icon: const Icon(Icons.restart_alt_rounded, size: 17),
+                        label: Text(s.t('reset_layout')),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.icon(
+                        onPressed: () => setState(() => _editOverlay = false),
+                        icon: const Icon(Icons.check_rounded, size: 17),
+                        label: Text(s.t('done')),
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -639,7 +733,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
                     filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
+                        horizontal: 8,
                         vertical: 6,
                       ),
                       decoration: BoxDecoration(
@@ -649,6 +743,16 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
                       ),
                       child: Row(
                         children: [
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(
+                              Icons.content_paste_rounded,
+                              size: 18,
+                              color: Color(0xFF8582FF),
+                            ),
+                            tooltip: s.t('paste'),
+                            onPressed: _pasteClipboardToRemote,
+                          ),
                           IconButton(
                             visualDensity: VisualDensity.compact,
                             icon: const Icon(

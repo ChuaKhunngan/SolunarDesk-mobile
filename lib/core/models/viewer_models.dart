@@ -377,6 +377,16 @@ class HostListNotifier extends StateNotifier<List<HostEndpoint>> {
     _persist();
   }
 
+  void renameHost(String id, String alias) {
+    final clean = alias.trim();
+    if (clean.isEmpty) return;
+    state = [
+      for (final item in state)
+        if (item.id == id) item.copyWith(alias: clean) else item,
+    ];
+    _persist();
+  }
+
   void removeHost(String id) {
     state = state.where((item) => item.id != id).toList();
     _persist();

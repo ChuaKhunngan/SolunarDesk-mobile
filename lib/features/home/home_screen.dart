@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/bridge/mobile_core_bridge.dart';
@@ -406,6 +407,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                       size: 20,
                       color: p.muted,
                     ),
+                    suffixIcon: IconButton(
+                      icon: Icon(
+                        Icons.content_paste_rounded,
+                        size: 18,
+                        color: p.muted,
+                      ),
+                      onPressed: () async {
+                        final data = await Clipboard.getData(
+                          Clipboard.kTextPlain,
+                        );
+                        final text = data?.text?.trim() ?? '';
+                        if (text.isNotEmpty && mounted) {
+                          _targetController.text = text;
+                        }
+                      },
+                    ),
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -548,6 +565,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 onConnect: () => _promptPasswordAndLaunch(host),
                 onToggleFavorite: () =>
                     ref.read(hostListProvider.notifier).toggleFavorite(host.id),
+                onRename: (alias) => ref
+                    .read(hostListProvider.notifier)
+                    .renameHost(host.id, alias),
                 onRemove: () =>
                     ref.read(hostListProvider.notifier).removeHost(host.id),
               ),
@@ -731,12 +751,14 @@ class _HostCard extends StatelessWidget {
     required this.host,
     required this.onConnect,
     required this.onToggleFavorite,
+    required this.onRename,
     required this.onRemove,
   });
 
   final HostEndpoint host;
   final VoidCallback onConnect;
   final VoidCallback onToggleFavorite;
+  final ValueChanged<String> onRename;
   final VoidCallback onRemove;
 
   IconData _platformIcon(String platform) {
@@ -745,6 +767,40 @@ class _HostCard extends StatelessWidget {
     if (lower.contains('win')) return Icons.desktop_windows_rounded;
     if (lower.contains('linux')) return Icons.terminal_rounded;
     return Icons.computer_rounded;
+  }
+
+  Future<void> _showRenameDialog(BuildContext context) async {
+    final s = AppStringsScope.of(context);
+    final ctrl = TextEditingController(
+      text: host.alias != host.id ? host.alias : '',
+    );
+    final renamed = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(s.t('rename')),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          textInputAction: TextInputAction.done,
+          onSubmitted: (v) => Navigator.of(ctx).pop(v),
+          decoration: InputDecoration(hintText: s.t('alias_hint')),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: Text(s.t('cancel')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text),
+            child: Text(s.t('save')),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (renamed != null && renamed.trim().isNotEmpty) {
+      onRename(renamed.trim());
+    }
   }
 
   @override
@@ -765,16 +821,38 @@ class _HostCard extends StatelessWidget {
           showModalBottomSheet<void>(
             context: context,
             builder: (ctx) => SafeArea(
-              child: ListTile(
-                leading: Icon(Icons.delete_outline_rounded, color: p.err),
-                title: Text(
-                  s.t('remove'),
-                  style: TextStyle(color: p.err, fontWeight: FontWeight.w600),
-                ),
-                onTap: () {
-                  Navigator.of(ctx).pop();
-                  onRemove();
-                },
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ListTile(
+                    leading: Icon(Icons.edit_outlined, color: p.text),
+                    title: Text(
+                      s.t('rename'),
+                      style: TextStyle(
+                        color: p.text,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      _showRenameDialog(context);
+                    },
+                  ),
+                  ListTile(
+                    leading: Icon(Icons.delete_outline_rounded, color: p.err),
+                    title: Text(
+                      s.t('remove'),
+                      style: TextStyle(
+                        color: p.err,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      onRemove();
+                    },
+                  ),
+                ],
               ),
             ),
           );

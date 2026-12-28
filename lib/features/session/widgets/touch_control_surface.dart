@@ -8,7 +8,8 @@ import '../../../core/models/viewer_models.dart';
 /// Multi-mode touch input surface designed for both office precision and low-latency gaming.
 ///
 /// - Trackpad: accelerated relative pointer, tap=LMB, double-tap-hold=drag,
-///   two-finger tap=RMB, two-finger vertical drag=scroll (at 1x) or pan (when zoomed),
+///   two-finger tap=RMB, three-finger tap=toggle soft keyboard,
+///   two-finger vertical drag=scroll (at 1x) or pan (when zoomed),
 ///   two-finger pinch=smooth 1x-4x zoom with focal lock.
 /// - DirectTouch: exact unprojected coordinate click across zoom/aspect-ratio bounds,
 ///   long-press=RMB with haptic feedback.
@@ -22,6 +23,7 @@ class TouchControlSurface extends StatefulWidget {
     required this.zoomNotifier,
     required this.onCursorChanged,
     required this.onPointerAction,
+    this.onThreeFingerTap,
     required this.child,
   });
 
@@ -36,13 +38,15 @@ class TouchControlSurface extends StatefulWidget {
     int buttons,
     int wheelY,
   }) onPointerAction;
+  final VoidCallback? onThreeFingerTap;
   final Widget child;
 
   @override
   State<TouchControlSurface> createState() => _TouchControlSurfaceState();
 }
 
-class _TouchControlSurfaceState extends State<TouchControlSurface> {
+class _TouchControlSurfaceState extends State<TouchControlSurface>
+    with SingleTickerProviderStateMixin {
   double _scale = 1.0;
   Offset _pan = Offset.zero;
 
@@ -55,16 +59,33 @@ class _TouchControlSurfaceState extends State<TouchControlSurface> {
   bool _isDraggingSelection = false;
   double _scrollAccumulator = 0.0;
 
+  late final AnimationController _rippleController;
+  Offset? _rippleScreenPos;
+  bool _rippleIsRightClick = false;
+
   @override
   void initState() {
     super.initState();
+    _rippleController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 280),
+    );
     widget.zoomNotifier.addListener(_onExternalZoomReset);
   }
 
   @override
   void dispose() {
     widget.zoomNotifier.removeListener(_onExternalZoomReset);
+    _rippleController.dispose();
     super.dispose();
+  }
+
+  void _triggerRipple(Offset screenPos, {required bool isRightClick}) {
+    setState(() {
+      _rippleScreenPos = screenPos;
+      _rippleIsRightClick = isRightClick;
+    });
+    _rippleController.forward(from: 0.0);
   }
 
   void _onExternalZoomReset() {
@@ -224,7 +245,6 @@ class _TouchControlSurfaceState extends State<TouchControlSurface> {
         });
         widget.zoomNotifier.value = _scale;
       } else {
-        // Two-finger vertical drag at 1x -> smooth mouse wheel scroll
         _scrollAccumulator += panDelta.dy;
         if (_scrollAccumulator.abs() >= 14.0) {
           final steps = (_scrollAccumulator / 14.0).truncate();
@@ -261,7 +281,7 @@ class _TouchControlSurfaceState extends State<TouchControlSurface> {
         ? const Duration(seconds: 1)
         : DateTime.now().difference(_gestureStart!);
 
-    if (elapsed.inMilliseconds < 220) {
+    if (elapsed.inMilliseconds < 240) {
       if (_maxPointersInGesture == 1) {
         if (widget.mode == TouchInputMode.directTouch &&
             viewport.width > 0 &&
@@ -269,13 +289,25 @@ class _TouchControlSurfaceState extends State<TouchControlSurface> {
           final next = _screenToNorm(e.localPosition, viewport);
           widget.onCursorChanged(next);
           _click(next, buttonMask: 1);
+          _triggerRipple(e.localPosition, isRightClick: false);
         } else {
           _click(widget.cursorNorm, buttonMask: 1);
+          _triggerRipple(
+            _normToScreen(widget.cursorNorm, viewport),
+            isRightClick: false,
+          );
         }
         _lastSingleTapUp = DateTime.now();
       } else if (_maxPointersInGesture == 2) {
         HapticFeedback.lightImpact();
         _click(widget.cursorNorm, buttonMask: 2);
+        _triggerRipple(
+          _normToScreen(widget.cursorNorm, viewport),
+          isRightClick: true,
+        );
+      } else if (_maxPointersInGesture >= 3) {
+        HapticFeedback.mediumImpact();
+        widget.onThreeFingerTap?.call();
       }
     }
   }
@@ -287,6 +319,7 @@ class _TouchControlSurfaceState extends State<TouchControlSurface> {
     HapticFeedback.mediumImpact();
     widget.onCursorChanged(next);
     _click(next, buttonMask: 2);
+    _triggerRipple(details.localPosition, isRightClick: true);
   }
 
   void _click(Offset norm, {required int buttonMask}) {
@@ -332,6 +365,36 @@ class _TouchControlSurfaceState extends State<TouchControlSurface> {
                     ),
                   ),
                 ),
+                if (_rippleScreenPos != null)
+                  AnimatedBuilder(
+                    animation: _rippleController,
+                    builder: (_, __) {
+                      final t = _rippleController.value;
+                      if (t <= 0.0 || t >= 1.0) return const SizedBox.shrink();
+                      final radius = 8.0 + 20.0 * Curves.easeOut.transform(t);
+                      final color = _rippleIsRightClick
+                          ? const Color(0xFF34D399)
+                          : const Color(0xFF8582FF);
+                      return Positioned(
+                        left: _rippleScreenPos!.dx - radius,
+                        top: _rippleScreenPos!.dy - radius,
+                        child: IgnorePointer(
+                          child: Container(
+                            width: radius * 2,
+                            height: radius * 2,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: color.withValues(alpha: (1.0 - t) * 0.9),
+                                width: 2.0,
+                              ),
+                              color: color.withValues(alpha: (1.0 - t) * 0.16),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
                 if (widget.mode == TouchInputMode.trackpad)
                   Positioned(
                     left: cursorPt.dx - 7,

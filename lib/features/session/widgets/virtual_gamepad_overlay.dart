@@ -1,7 +1,9 @@
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../core/models/viewer_models.dart';
 
@@ -21,13 +23,14 @@ class _VirtualButtonSpec {
   Offset normPos;
 }
 
-/// Editable virtual joystick & floating hotkey HUD for mobile gaming & office shortcuts.
+/// Editable & persistent Obsidian virtual joystick + floating hotkey HUD.
 class VirtualGamepadOverlay extends StatefulWidget {
   const VirtualGamepadOverlay({
     super.key,
     required this.preset,
     required this.editMode,
     required this.opacity,
+    required this.resetVersion,
     required this.onKeyChanged,
     required this.onMouseButtonChanged,
     required this.onLeftStickChanged,
@@ -36,6 +39,7 @@ class VirtualGamepadOverlay extends StatefulWidget {
   final ControlOverlayPreset preset;
   final bool editMode;
   final double opacity;
+  final int resetVersion;
   final void Function(int keyCode, bool pressed) onKeyChanged;
   final void Function(int buttonMask, bool pressed) onMouseButtonChanged;
   final void Function(int lx, int ly) onLeftStickChanged;
@@ -45,14 +49,18 @@ class VirtualGamepadOverlay extends StatefulWidget {
 }
 
 class _VirtualGamepadOverlayState extends State<VirtualGamepadOverlay> {
+  static const _kDefaultStick = Offset(0.14, 0.72);
+
   late List<_VirtualButtonSpec> _buttons;
-  Offset _stickCenterNorm = const Offset(0.14, 0.72);
+  Offset _stickCenterNorm = _kDefaultStick;
   Offset _stickKnob = Offset.zero;
+  final Set<String> _pressedIds = {};
 
   @override
   void initState() {
     super.initState();
     _buttons = _presetButtons(widget.preset);
+    _hydrateLayout();
   }
 
   @override
@@ -60,8 +68,74 @@ class _VirtualGamepadOverlayState extends State<VirtualGamepadOverlay> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.preset != widget.preset) {
       _buttons = _presetButtons(widget.preset);
+      _stickCenterNorm = _kDefaultStick;
       _stickKnob = Offset.zero;
+      _pressedIds.clear();
+      _hydrateLayout();
+    } else if (oldWidget.resetVersion != widget.resetVersion) {
+      _resetLayout();
     }
+  }
+
+  String get _prefsKey => 'solunardesk.overlay_layout.${widget.preset.name}';
+
+  Future<void> _hydrateLayout() async {
+    if (widget.preset == ControlOverlayPreset.off) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefsKey);
+      if (raw == null || raw.isEmpty || !mounted) return;
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      setState(() {
+        final stick = map['stick'];
+        if (stick is List && stick.length == 2) {
+          _stickCenterNorm = Offset(
+            (stick[0] as num).toDouble().clamp(0.08, 0.92),
+            (stick[1] as num).toDouble().clamp(0.15, 0.88),
+          );
+        }
+        final btns = map['buttons'];
+        if (btns is Map<String, dynamic>) {
+          for (final btn in _buttons) {
+            final coords = btns[btn.id];
+            if (coords is List && coords.length == 2) {
+              btn.normPos = Offset(
+                (coords[0] as num).toDouble().clamp(0.05, 0.95),
+                (coords[1] as num).toDouble().clamp(0.10, 0.92),
+              );
+            }
+          }
+        }
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _persistLayout() async {
+    if (widget.preset == ControlOverlayPreset.off) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _prefsKey,
+        jsonEncode({
+          'stick': [_stickCenterNorm.dx, _stickCenterNorm.dy],
+          'buttons': {
+            for (final b in _buttons) b.id: [b.normPos.dx, b.normPos.dy],
+          },
+        }),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _resetLayout() async {
+    setState(() {
+      _buttons = _presetButtons(widget.preset);
+      _stickCenterNorm = _kDefaultStick;
+      _stickKnob = Offset.zero;
+    });
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_prefsKey);
+    } catch (_) {}
   }
 
   List<_VirtualButtonSpec> _presetButtons(ControlOverlayPreset preset) {
@@ -205,7 +279,10 @@ class _VirtualGamepadOverlayState extends State<VirtualGamepadOverlay> {
           widget.onLeftStickChanged(lx, ly);
         },
         onPanEnd: (_) {
-          if (widget.editMode) return;
+          if (widget.editMode) {
+            _persistLayout();
+            return;
+          }
           setState(() => _stickKnob = Offset.zero);
           widget.onLeftStickChanged(0, 0);
         },
@@ -214,13 +291,16 @@ class _VirtualGamepadOverlayState extends State<VirtualGamepadOverlay> {
           height: outerRadius * 2,
           decoration: BoxDecoration(
             shape: BoxShape.circle,
-            color: const Color(0x881A1822),
+            color: const Color(0x99111622),
             border: Border.all(
               color: widget.editMode
-                  ? const Color(0xFF8E75FF)
-                  : Colors.white.withValues(alpha: 0.28),
-              width: widget.editMode ? 2.2 : 1.4,
+                  ? const Color(0xFF8582FF)
+                  : const Color(0xFF26314A),
+              width: widget.editMode ? 2.2 : 1.5,
             ),
+            boxShadow: const [
+              BoxShadow(color: Colors.black38, blurRadius: 12),
+            ],
           ),
           child: Center(
             child: Transform.translate(
@@ -230,8 +310,18 @@ class _VirtualGamepadOverlayState extends State<VirtualGamepadOverlay> {
                 height: knobRadius * 2,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: const Color(0xCC7B5FF0),
+                  gradient: const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [Color(0xDD6E6BFF), Color(0xDD8B6BFF)],
+                  ),
                   border: Border.all(color: Colors.white70, width: 1.5),
+                  boxShadow: [
+                    BoxShadow(
+                      color: const Color(0xFF6E6BFF).withValues(alpha: 0.45),
+                      blurRadius: 10,
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -249,6 +339,7 @@ class _VirtualGamepadOverlayState extends State<VirtualGamepadOverlay> {
     final top = (spec.normPos.dy * size.height - diameter / 2)
         .clamp(6.0, math.max(6.0, size.height - diameter - 6.0))
         .toDouble();
+    final pressed = _pressedIds.contains(spec.id);
 
     return Positioned(
       left: left,
@@ -266,10 +357,12 @@ class _VirtualGamepadOverlayState extends State<VirtualGamepadOverlay> {
                 });
               }
             : null,
+        onPanEnd: widget.editMode ? (_) => _persistLayout() : null,
         onTapDown: widget.editMode
             ? null
             : (_) {
                 HapticFeedback.selectionClick();
+                setState(() => _pressedIds.add(spec.id));
                 if (spec.isMouseButton) {
                   widget.onMouseButtonChanged(spec.keyCode, true);
                 } else {
@@ -279,6 +372,7 @@ class _VirtualGamepadOverlayState extends State<VirtualGamepadOverlay> {
         onTapUp: widget.editMode
             ? null
             : (_) {
+                setState(() => _pressedIds.remove(spec.id));
                 if (spec.isMouseButton) {
                   widget.onMouseButtonChanged(spec.keyCode, false);
                 } else {
@@ -288,33 +382,47 @@ class _VirtualGamepadOverlayState extends State<VirtualGamepadOverlay> {
         onTapCancel: widget.editMode
             ? null
             : () {
+                setState(() => _pressedIds.remove(spec.id));
                 if (spec.isMouseButton) {
                   widget.onMouseButtonChanged(spec.keyCode, false);
                 } else {
                   widget.onKeyChanged(spec.keyCode, false);
                 }
               },
-        child: Container(
-          width: diameter,
-          height: diameter,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: const Color(0xAA1A1822),
-            border: Border.all(
-              color: widget.editMode
-                  ? const Color(0xFF8E75FF)
-                  : Colors.white.withValues(alpha: 0.34),
-              width: widget.editMode ? 2.2 : 1.4,
+        child: AnimatedScale(
+          scale: pressed ? 0.91 : 1.0,
+          duration: const Duration(milliseconds: 70),
+          child: Container(
+            width: diameter,
+            height: diameter,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color:
+                  pressed ? const Color(0xCC6E6BFF) : const Color(0xB3111622),
+              border: Border.all(
+                color: widget.editMode || pressed
+                    ? const Color(0xFF8582FF)
+                    : const Color(0xFF334263),
+                width: widget.editMode ? 2.2 : 1.5,
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: pressed
+                      ? const Color(0xFF6E6BFF).withValues(alpha: 0.5)
+                      : Colors.black38,
+                  blurRadius: pressed ? 14 : 8,
+                ),
+              ],
             ),
-          ),
-          alignment: Alignment.center,
-          child: Text(
-            spec.label,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 12,
-              fontWeight: FontWeight.w700,
-              letterSpacing: 0.3,
+            alignment: Alignment.center,
+            child: Text(
+              spec.label,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.3,
+              ),
             ),
           ),
         ),
