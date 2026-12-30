@@ -5,14 +5,17 @@ import 'package:flutter/services.dart';
 
 import '../../../core/models/viewer_models.dart';
 
+enum _TwoFingerIntent { undecided, scroll, zoom }
+
 /// Multi-mode touch input surface designed for both office precision and low-latency gaming.
 ///
 /// - Trackpad: accelerated relative pointer, tap=LMB, double-tap-hold=drag,
 ///   two-finger tap=RMB, three-finger tap=toggle soft keyboard,
 ///   two-finger vertical drag=scroll (at 1x) or pan (when zoomed),
-///   two-finger pinch=smooth 1x-4x zoom with focal lock.
-/// - DirectTouch: exact unprojected coordinate click across zoom/aspect-ratio bounds,
-///   long-press=RMB with haptic feedback.
+///   two-finger pinch=smooth 1x-4x focal-anchored zoom.
+/// - DirectTouch: exact unprojected coordinate click across zoom & FIT/FILL bounds,
+///   single-finger drag=LMB drag, long-press=RMB with haptic feedback,
+///   two-finger scroll/pinch-zoom/pan.
 /// - FpsLook: raw high-sensitivity relative look delta.
 class TouchControlSurface extends StatefulWidget {
   const TouchControlSurface({
@@ -25,6 +28,7 @@ class TouchControlSurface extends StatefulWidget {
     required this.onPointerAction,
     this.onThreeFingerTap,
     this.showCursor = true,
+    this.fillScreen = false,
     required this.child,
   });
 
@@ -41,6 +45,7 @@ class TouchControlSurface extends StatefulWidget {
   }) onPointerAction;
   final VoidCallback? onThreeFingerTap;
   final bool showCursor;
+  final bool fillScreen;
   final Widget child;
 
   @override
@@ -49,16 +54,24 @@ class TouchControlSurface extends StatefulWidget {
 
 class _TouchControlSurfaceState extends State<TouchControlSurface>
     with SingleTickerProviderStateMixin {
+  static const double _tapSlopPx = 12.0;
+
   double _scale = 1.0;
   Offset _pan = Offset.zero;
 
   final Map<int, Offset> _activePointers = {};
   Offset? _lastFocal;
+  Offset? _gestureStartFocal;
   double? _lastPinchDist;
+  double? _initialPinchDist;
+  double _totalTravelPx = 0.0;
   int _maxPointersInGesture = 0;
   DateTime? _gestureStart;
   DateTime? _lastSingleTapUp;
   bool _isDraggingSelection = false;
+  bool _directDragActive = false;
+  bool _longPressFired = false;
+  _TwoFingerIntent _twoFingerIntent = _TwoFingerIntent.undecided;
   double _scrollAccumulator = 0.0;
 
   late final AnimationController _rippleController;
@@ -106,14 +119,28 @@ class _TouchControlSurfaceState extends State<TouchControlSurface>
         : (16.0 / 9.0);
     final viewAr =
         viewport.height > 0 ? viewport.width / viewport.height : ar;
-    if (viewAr > ar) {
-      final h = viewport.height;
-      final w = h * ar;
-      return Rect.fromLTWH((viewport.width - w) * 0.5, 0, w, h);
+    if (widget.fillScreen) {
+      // Matches BoxFit.cover
+      if (viewAr > ar) {
+        final w = viewport.width;
+        final h = w / ar;
+        return Rect.fromLTWH(0, (viewport.height - h) * 0.5, w, h);
+      } else {
+        final h = viewport.height;
+        final w = h * ar;
+        return Rect.fromLTWH((viewport.width - w) * 0.5, 0, w, h);
+      }
     } else {
-      final w = viewport.width;
-      final h = w / ar;
-      return Rect.fromLTWH(0, (viewport.height - h) * 0.5, w, h);
+      // Matches BoxFit.contain
+      if (viewAr > ar) {
+        final h = viewport.height;
+        final w = h * ar;
+        return Rect.fromLTWH((viewport.width - w) * 0.5, 0, w, h);
+      } else {
+        final w = viewport.width;
+        final h = w / ar;
+        return Rect.fromLTWH(0, (viewport.height - h) * 0.5, w, h);
+      }
     }
   }
 
@@ -166,14 +193,32 @@ class _TouchControlSurfaceState extends State<TouchControlSurface>
     return (pts[0] - pts[1]).distance;
   }
 
+  void _releaseActiveDrag() {
+    if (_isDraggingSelection || _directDragActive) {
+      _isDraggingSelection = false;
+      _directDragActive = false;
+      widget.onPointerAction(
+        normX: widget.cursorNorm.dx,
+        normY: widget.cursorNorm.dy,
+        buttons: 0,
+      );
+    }
+  }
+
   void _handlePointerDown(PointerDownEvent e, Size viewport) {
     _activePointers[e.pointer] = e.localPosition;
     if (_activePointers.length == 1) {
       _gestureStart = DateTime.now();
       _maxPointersInGesture = 1;
       _lastFocal = e.localPosition;
+      _gestureStartFocal = e.localPosition;
+      _totalTravelPx = 0.0;
       _lastPinchDist = null;
+      _initialPinchDist = null;
+      _twoFingerIntent = _TwoFingerIntent.undecided;
       _scrollAccumulator = 0.0;
+      _directDragActive = false;
+      _longPressFired = false;
 
       if (widget.mode == TouchInputMode.trackpad && _lastSingleTapUp != null) {
         final gap = DateTime.now().difference(_lastSingleTapUp!);
@@ -188,10 +233,18 @@ class _TouchControlSurfaceState extends State<TouchControlSurface>
         }
       }
     } else {
+      // Transitioning from 1 finger to 2+ fingers: release any active single-finger drag.
+      _releaseActiveDrag();
       _maxPointersInGesture =
           math.max(_maxPointersInGesture, _activePointers.length);
-      _lastFocal = _centroid();
-      _lastPinchDist = _twoFingerDistance();
+      final center = _centroid();
+      final dist = _twoFingerDistance();
+      _lastFocal = center;
+      _gestureStartFocal = center;
+      _lastPinchDist = dist;
+      _initialPinchDist = dist;
+      _twoFingerIntent =
+          _scale > 1.02 ? _TwoFingerIntent.zoom : _TwoFingerIntent.undecided;
     }
   }
 
@@ -200,9 +253,13 @@ class _TouchControlSurfaceState extends State<TouchControlSurface>
     if (viewport.width <= 0 || viewport.height <= 0) return;
 
     if (_activePointers.length == 1) {
+      // Ignore residual single-finger move after lifting one finger from a multi-touch gesture.
+      if (_maxPointersInGesture > 1) return;
+
       final prev = _lastFocal ?? e.localPosition;
       final delta = e.localPosition - prev;
       _lastFocal = e.localPosition;
+      _totalTravelPx += delta.distance;
 
       if (widget.mode == TouchInputMode.trackpad ||
           widget.mode == TouchInputMode.fpsLook) {
@@ -221,9 +278,30 @@ class _TouchControlSurfaceState extends State<TouchControlSurface>
           buttons: _isDraggingSelection ? 1 : 0,
         );
       } else {
+        // DirectTouch: once moved past tap slop, hold LMB for natural window/slider drag.
+        if (_longPressFired) return;
         final next = _screenToNorm(e.localPosition, viewport);
+        if (!_directDragActive && _totalTravelPx >= _tapSlopPx) {
+          _directDragActive = true;
+          final startNorm = _screenToNorm(
+            _gestureStartFocal ?? e.localPosition,
+            viewport,
+          );
+          widget.onCursorChanged(startNorm);
+          widget.onPointerAction(
+            normX: startNorm.dx,
+            normY: startNorm.dy,
+            buttons: 1,
+          );
+        }
         widget.onCursorChanged(next);
-        widget.onPointerAction(normX: next.dx, normY: next.dy);
+        if (_directDragActive) {
+          widget.onPointerAction(
+            normX: next.dx,
+            normY: next.dy,
+            buttons: 1,
+          );
+        }
       }
     } else if (_activePointers.length == 2) {
       final center = _centroid();
@@ -234,30 +312,59 @@ class _TouchControlSurfaceState extends State<TouchControlSurface>
       _lastPinchDist = dist;
 
       final panDelta = center - prevCenter;
-      final distDelta = (dist - prevDist).abs();
+      _totalTravelPx += panDelta.distance + (dist - prevDist).abs();
 
-      if (widget.mode != TouchInputMode.fpsLook &&
-          prevDist > 20.0 &&
-          (distDelta > 1.8 || _scale > 1.02)) {
+      if (widget.mode == TouchInputMode.fpsLook) {
+        _emitScroll(panDelta.dy);
+        return;
+      }
+
+      if (_twoFingerIntent == _TwoFingerIntent.undecided) {
+        final pinchSpread = (dist - (_initialPinchDist ?? dist)).abs();
+        final verticalShift =
+            (center.dy - (_gestureStartFocal?.dy ?? center.dy)).abs();
+        if (pinchSpread > 18.0) {
+          _twoFingerIntent = _TwoFingerIntent.zoom;
+        } else if (verticalShift > 10.0) {
+          _twoFingerIntent = _TwoFingerIntent.scroll;
+        } else {
+          return;
+        }
+      }
+
+      if (_twoFingerIntent == _TwoFingerIntent.zoom && prevDist > 20.0) {
         final nextScale = (_scale * (dist / prevDist)).clamp(1.0, 4.0);
-        final nextPan = _clampPan(_pan + panDelta, nextScale, viewport);
+        final ratio = nextScale / _scale;
+        final focalFromCenter =
+            center - Offset(viewport.width * 0.5, viewport.height * 0.5);
+        final anchoredPan =
+            focalFromCenter * (1.0 - ratio) + _pan * ratio + panDelta;
+        final clampedScale = nextScale < 1.03 ? 1.0 : nextScale;
+        final nextPan = _clampPan(anchoredPan, clampedScale, viewport);
         setState(() {
-          _scale = nextScale < 1.03 ? 1.0 : nextScale;
+          _scale = clampedScale;
           _pan = _scale == 1.0 ? Offset.zero : nextPan;
         });
         widget.zoomNotifier.value = _scale;
-      } else {
-        _scrollAccumulator += panDelta.dy;
-        if (_scrollAccumulator.abs() >= 14.0) {
-          final steps = (_scrollAccumulator / 14.0).truncate();
-          _scrollAccumulator -= steps * 14.0;
-          widget.onPointerAction(
-            normX: widget.cursorNorm.dx,
-            normY: widget.cursorNorm.dy,
-            wheelY: steps * 120,
-          );
-        }
+      } else if (_twoFingerIntent == _TwoFingerIntent.scroll) {
+        _emitScroll(panDelta.dy);
       }
+    }
+  }
+
+  void _emitScroll(double dy) {
+    _scrollAccumulator += dy;
+    const stepPx = 16.0;
+    if (_scrollAccumulator.abs() >= stepPx) {
+      final steps = (_scrollAccumulator / stepPx).truncate();
+      _scrollAccumulator -= steps * stepPx;
+      // Protocol A expects scroll notch units (desktop multiplies by WHEEL_DELTA on Windows
+      // and passes directly to enigo on macOS/Linux).
+      widget.onPointerAction(
+        normX: widget.cursorNorm.dx,
+        normY: widget.cursorNorm.dy,
+        wheelY: steps * 2,
+      );
     }
   }
 
@@ -269,13 +376,13 @@ class _TouchControlSurfaceState extends State<TouchControlSurface>
       return;
     }
 
-    if (_isDraggingSelection) {
-      _isDraggingSelection = false;
-      widget.onPointerAction(
-        normX: widget.cursorNorm.dx,
-        normY: widget.cursorNorm.dy,
-        buttons: 0,
-      );
+    if (_isDraggingSelection || _directDragActive) {
+      _releaseActiveDrag();
+      return;
+    }
+
+    if (_longPressFired) {
+      _longPressFired = false;
       return;
     }
 
@@ -283,7 +390,8 @@ class _TouchControlSurfaceState extends State<TouchControlSurface>
         ? const Duration(seconds: 1)
         : DateTime.now().difference(_gestureStart!);
 
-    if (elapsed.inMilliseconds < 240) {
+    // Only treat as a tap if finger(s) did not drag/scroll/pinch beyond tap slop.
+    if (elapsed.inMilliseconds < 260 && _totalTravelPx < _tapSlopPx) {
       if (_maxPointersInGesture == 1) {
         if (widget.mode == TouchInputMode.directTouch &&
             viewport.width > 0 &&
@@ -314,9 +422,18 @@ class _TouchControlSurfaceState extends State<TouchControlSurface>
     }
   }
 
+  void _handlePointerCancel(PointerCancelEvent e) {
+    _activePointers.remove(e.pointer);
+    if (_activePointers.isEmpty) {
+      _releaseActiveDrag();
+    }
+  }
+
   void _handleLongPress(LongPressStartDetails details, Size viewport) {
     if (widget.mode != TouchInputMode.directTouch) return;
+    if (_maxPointersInGesture > 1 || _totalTravelPx >= _tapSlopPx) return;
     if (viewport.width <= 0 || viewport.height <= 0) return;
+    _longPressFired = true;
     final next = _screenToNorm(details.localPosition, viewport);
     HapticFeedback.mediumImpact();
     widget.onCursorChanged(next);
@@ -351,7 +468,7 @@ class _TouchControlSurfaceState extends State<TouchControlSurface>
           onPointerDown: (e) => _handlePointerDown(e, viewport),
           onPointerMove: (e) => _handlePointerMove(e, viewport),
           onPointerUp: (e) => _handlePointerUp(e, viewport),
-          onPointerCancel: (e) => _activePointers.remove(e.pointer),
+          onPointerCancel: _handlePointerCancel,
           child: GestureDetector(
             behavior: HitTestBehavior.translucent,
             onLongPressStart: (d) => _handleLongPress(d, viewport),

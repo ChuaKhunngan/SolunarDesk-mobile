@@ -468,6 +468,14 @@ impl SessionRegistry {
                 let pressed = input.buttons & !prev_buttons;
                 let released = prev_buttons & !input.buttons;
                 if pressed != 0 {
+                    // Protocol A MOUSE_TYPE_DOWN ignores (x, y) on desktop hosts;
+                    // always move the cursor to (x, y) first so direct-touch taps land accurately.
+                    let _ = tx.send(KernelCommand::Mouse {
+                        mask: 0,
+                        x,
+                        y,
+                        modifiers: Vec::new(),
+                    });
                     let _ = tx.send(KernelCommand::Mouse {
                         mask: ((pressed as i32) << 3) | 1,
                         x,
@@ -475,6 +483,12 @@ impl SessionRegistry {
                         modifiers: Vec::new(),
                     });
                 } else if released != 0 {
+                    let _ = tx.send(KernelCommand::Mouse {
+                        mask: 0,
+                        x,
+                        y,
+                        modifiers: Vec::new(),
+                    });
                     let _ = tx.send(KernelCommand::Mouse {
                         mask: ((released as i32) << 3) | 2,
                         x,

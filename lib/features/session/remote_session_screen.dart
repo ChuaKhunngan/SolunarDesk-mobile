@@ -332,6 +332,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
             contentAspectRatio: contentAr,
             zoomNotifier: _zoomNotifier,
             showCursor: _receivedVideo,
+            fillScreen: _fillScreen,
             onCursorChanged: (next) => setState(() => _cursorNorm = next),
             onThreeFingerTap: _togglePcKeyboard,
             onPointerAction: ({
