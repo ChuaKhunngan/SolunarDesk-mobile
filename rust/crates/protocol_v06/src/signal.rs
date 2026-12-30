@@ -2,6 +2,7 @@
 
 use crate::addr_mangle::decode_mangled_addr;
 use crate::framing::ProtocolTcpStream;
+use crate::kcp_transport::{KcpSessionGuard, KcpSiblingHandle};
 use crate::kernel::{
     ProtocolConfig, TransportKind, DEFAULT_DIRECT_PORT, DEFAULT_RELAY_PORT, DEFAULT_RENDEZVOUS_PORT,
 };
@@ -45,6 +46,8 @@ pub struct EstablishedTransport {
     pub transport: TransportKind,
     pub signed_id_pk: Vec<u8>,
     pub peer_ed25519_pk: Option<[u8; 32]>,
+    pub kcp_guard: Option<KcpSessionGuard>,
+    pub kcp_sibling: Option<KcpSiblingHandle>,
 }
 
 fn is_direct_host(target: &str) -> bool {
@@ -312,6 +315,8 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
             transport: TransportKind::DirectIp,
             signed_id_pk: Vec::new(),
             peer_ed25519_pk: None,
+            kcp_guard: None,
+            kcp_sibling: None,
         });
     }
 
@@ -384,6 +389,8 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
                     transport: TransportKind::Relay,
                     signed_id_pk: rr.signed_id_pk,
                     peer_ed25519_pk: None,
+                    kcp_guard: None,
+                    kcp_sibling: None,
                 });
             }
             RendezvousInbound::PunchHoleResponse(ph) => {
@@ -427,6 +434,8 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
                                     transport: TransportKind::DirectTcp,
                                     signed_id_pk: ph.signed_id_pk,
                                     peer_ed25519_pk: None,
+                                    kcp_guard: None,
+                                    kcp_sibling: None,
                                 });
                             }
                         }
@@ -446,6 +455,8 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
                     transport: TransportKind::Relay,
                     signed_id_pk: ph.signed_id_pk,
                     peer_ed25519_pk: None,
+                    kcp_guard: None,
+                    kcp_sibling: None,
                 });
             }
             _ => {}

@@ -7,7 +7,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 pub const KX_VERSION_LATEST: u32 = 1;
@@ -263,7 +263,7 @@ async fn read_framed<R: AsyncReadExt + Unpin>(
 }
 
 pub struct ProtocolReader {
-    reader: tokio::net::tcp::OwnedReadHalf,
+    reader: Box<dyn AsyncRead + Unpin + Send>,
     cipher: Option<RecvCipher>,
 }
 
@@ -274,7 +274,7 @@ impl ProtocolReader {
 }
 
 pub struct ProtocolWriter {
-    writer: tokio::net::tcp::OwnedWriteHalf,
+    writer: Box<dyn AsyncWrite + Unpin + Send>,
     cipher: Option<SendCipher>,
 }
 
@@ -288,21 +288,36 @@ impl ProtocolWriter {
     }
 }
 
-pub struct ProtocolTcpStream {
-    stream: TcpStream,
+pub struct ProtocolStream {
+    reader: Box<dyn AsyncRead + Unpin + Send>,
+    writer: Box<dyn AsyncWrite + Unpin + Send>,
     local_addr: SocketAddr,
     cipher: Option<StreamCipher>,
 }
 
-impl ProtocolTcpStream {
+pub type ProtocolTcpStream = ProtocolStream;
+
+impl ProtocolStream {
     pub fn from_tcp(stream: TcpStream) -> io::Result<Self> {
         let _ = stream.set_nodelay(true);
         let local_addr = stream.local_addr()?;
+        let (r, w) = stream.into_split();
         Ok(Self {
-            stream,
+            reader: Box::new(r),
+            writer: Box::new(w),
             local_addr,
             cipher: None,
         })
+    }
+
+    pub fn from_kcp(stream: kcp_sys::stream::KcpStream, local_addr: SocketAddr) -> Self {
+        let (r, w) = tokio::io::split(stream);
+        Self {
+            reader: Box::new(r),
+            writer: Box::new(w),
+            local_addr,
+            cipher: None,
+        }
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -319,7 +334,6 @@ impl ProtocolTcpStream {
     }
 
     pub fn into_split(self) -> (ProtocolReader, ProtocolWriter) {
-        let (read_half, write_half) = self.stream.into_split();
         let (send_cipher, recv_cipher) = match self.cipher {
             Some(c) => {
                 let (s, r) = c.split();
@@ -329,11 +343,11 @@ impl ProtocolTcpStream {
         };
         (
             ProtocolReader {
-                reader: read_half,
+                reader: self.reader,
                 cipher: recv_cipher,
             },
             ProtocolWriter {
-                writer: write_half,
+                writer: self.writer,
                 cipher: send_cipher,
             },
         )
@@ -341,12 +355,12 @@ impl ProtocolTcpStream {
 
     pub async fn send_frame(&mut self, payload: &[u8]) -> Result<(), FramingError> {
         let send_cipher = self.cipher.as_mut().map(|c| &mut c.send);
-        write_framed(&mut self.stream, send_cipher, payload).await
+        write_framed(&mut self.writer, send_cipher, payload).await
     }
 
     pub async fn recv_frame(&mut self) -> Result<Vec<u8>, FramingError> {
         let recv_cipher = self.cipher.as_mut().map(|c| &mut c.recv);
-        read_framed(&mut self.stream, recv_cipher).await
+        read_framed(&mut self.reader, recv_cipher).await
     }
 
     pub async fn recv_frame_timeout(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, FramingError> {

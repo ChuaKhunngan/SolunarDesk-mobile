@@ -286,6 +286,7 @@ impl ManagedSession {
                         guard.phase = SessionPhase::Connected;
                         guard.secured = info.secured;
                         guard.transport_kind = match info.transport {
+                            ProtoTransport::DirectUdpKcp => TransportKind::SlnpDirect,
                             ProtoTransport::DirectIp | ProtoTransport::DirectTcp => {
                                 TransportKind::TcpDirect
                             }

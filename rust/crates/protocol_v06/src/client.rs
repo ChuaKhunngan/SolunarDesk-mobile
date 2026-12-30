@@ -1,6 +1,6 @@
 //! Clean-room Protocol A E2EE handshake, authentication, and async session runner.
 
-use crate::framing::{KxTranscript, ProtocolTcpStream, StreamCipher, KX_VERSION_LATEST};
+use crate::framing::{KxTranscript, ProtocolReader, ProtocolTcpStream, ProtocolWriter, StreamCipher, KX_VERSION_LATEST};
 use crate::kernel::{
     KernelCommand, KernelEvent, KernelState, ProtocolConfig, ProtocolSessionHandle,
     RemotePeerInfo,
@@ -75,6 +75,7 @@ fn decode_signal_root_key(key_b64: &str) -> Result<[u8; 32], ClientError> {
 }
 
 /// Performs the peer-authenticated X25519 + XSalsa20-Poly1305 handshake.
+/// Returns `Ok(Some(master_key))` when E2EE is established, or `Ok(None)` on unsigned direct IP.
 async fn perform_e2ee_handshake(
     peer_id: &str,
     signed_id_pk: &[u8],
@@ -82,14 +83,14 @@ async fn perform_e2ee_handshake(
     signal_key_b64: &str,
     stream: &mut ProtocolTcpStream,
     transport: crate::kernel::TransportKind,
-) -> Result<bool, ClientError> {
+) -> Result<Option<[u8; 32]>, ClientError> {
     let peer_ed25519_pk = if let Some(pk) = preverified_peer_pk {
         pk
     } else {
         if signed_id_pk.is_empty() {
             // Direct IP or unsigned path: send an empty Message so peer advances to Hash.
             stream.send_frame(&[]).await?;
-            return Ok(false);
+            return Ok(None);
         }
         let root_pk = decode_signal_root_key(signal_key_b64)?;
         let id_pk_bytes = open_ed25519_signed(signed_id_pk, &root_pk)?;
@@ -157,7 +158,7 @@ async fn perform_e2ee_handshake(
         StreamCipher::new_v0(symmetric_key)
     };
     stream.enable_cipher(cipher);
-    Ok(true)
+    Ok(Some(symmetric_key))
 }
 
 fn compute_password_digest(password: &str, salt: &str, challenge: &str) -> Vec<u8> {
@@ -199,7 +200,7 @@ async fn run_session_loop(
     let mut established = establish_transport(&cfg).await?;
 
     let _ = evt_tx.send(KernelEvent::StateChanged(KernelState::Handshaking));
-    let secured = perform_e2ee_handshake(
+    let master_key = perform_e2ee_handshake(
         &cfg.target,
         &established.signed_id_pk,
         established.peer_ed25519_pk,
@@ -208,6 +209,7 @@ async fn run_session_loop(
         established.transport,
     )
     .await?;
+    let secured = master_key.is_some();
 
     let _ = evt_tx.send(KernelEvent::StateChanged(KernelState::Authenticating));
     let peer_info = authenticate_session(&cfg, &mut established.stream, established.transport, secured).await?;
@@ -215,15 +217,33 @@ async fn run_session_loop(
     let _ = evt_tx.send(KernelEvent::Connected(peer_info));
     let _ = evt_tx.send(KernelEvent::StateChanged(KernelState::Streaming));
 
+    let _kcp_guard = established.kcp_guard;
     let (mut reader, mut writer) = established.stream.into_split();
     let transport = established.transport;
     let (echo_tx, mut echo_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+    // On KCP-over-UDP sessions with E2EE, asynchronously open the dedicated encrypted
+    // input sibling lane (`rd-input-lane-v1`) so pointer/keyboard/gamepad events never
+    // contend with video keyframes. If the host doesn't accept it, stay on primary stream.
+    let (input_lane_tx, mut input_lane_rx) =
+        tokio::sync::oneshot::channel::<(ProtocolReader, ProtocolWriter)>();
+    if let (Some(sibling), Some(key)) = (established.kcp_sibling, master_key) {
+        tokio::spawn(async move {
+            if let Ok(lane) = sibling.open_input_lane(key).await {
+                let _ = input_lane_tx.send(lane);
+            }
+        });
+    } else {
+        drop(input_lane_tx);
+    }
 
     // Full-duplex split: reader NEVER sits inside tokio::select! with commands,
     // preventing mid-frame read_exact cancellation that would desync the
     // length-prefixed XSalsa20-Poly1305 stream whenever input events are sent.
     let writer_evt_tx = evt_tx.clone();
     let writer_task = tokio::spawn(async move {
+        let mut input_lane: Option<(ProtocolReader, ProtocolWriter)> = None;
+        let mut input_lane_pending = true;
         let mut keepalive = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(10),
             Duration::from_secs(10),
@@ -233,6 +253,12 @@ async fn run_session_loop(
         let res: Result<(), ClientError> = loop {
             tokio::select! {
                 biased;
+                lane_res = &mut input_lane_rx, if input_lane_pending => {
+                    input_lane_pending = false;
+                    if let Ok(lane) = lane_res {
+                        input_lane = Some(lane);
+                    }
+                }
                 Some(raw_echo) = echo_rx.recv() => {
                     if let Err(e) = writer.send_frame(&raw_echo).await {
                         break Err(ClientError::Framing(e));
@@ -245,7 +271,17 @@ async fn run_session_loop(
                     let send_res = match cmd {
                         KernelCommand::Mouse { mask, x, y, modifiers } => {
                             let bytes = encode_mouse_event(mask, x, y, &modifiers);
-                            writer.send_frame(&bytes).await
+                            if let Some((_, ref mut in_wr)) = input_lane {
+                                match in_wr.send_frame(&bytes).await {
+                                    Ok(()) => Ok(()),
+                                    Err(_) => {
+                                        input_lane = None;
+                                        writer.send_frame(&bytes).await
+                                    }
+                                }
+                            } else {
+                                writer.send_frame(&bytes).await
+                            }
                         }
                         KernelCommand::Key { down, press, control_key, chr, unicode, seq, modifiers } => {
                             let bytes = encode_key_event(
@@ -257,11 +293,31 @@ async fn run_session_loop(
                                 seq.as_deref(),
                                 &modifiers,
                             );
-                            writer.send_frame(&bytes).await
+                            if let Some((_, ref mut in_wr)) = input_lane {
+                                match in_wr.send_frame(&bytes).await {
+                                    Ok(()) => Ok(()),
+                                    Err(_) => {
+                                        input_lane = None;
+                                        writer.send_frame(&bytes).await
+                                    }
+                                }
+                            } else {
+                                writer.send_frame(&bytes).await
+                            }
                         }
                         KernelCommand::Gamepad(payload) => {
                             let bytes = encode_gamepad_payload(&payload);
-                            writer.send_frame(&bytes).await
+                            if let Some((_, ref mut in_wr)) = input_lane {
+                                match in_wr.send_frame(&bytes).await {
+                                    Ok(()) => Ok(()),
+                                    Err(_) => {
+                                        input_lane = None;
+                                        writer.send_frame(&bytes).await
+                                    }
+                                }
+                            } else {
+                                writer.send_frame(&bytes).await
+                            }
                         }
                         KernelCommand::UpdateOptions {
                             image_quality,

@@ -63,6 +63,8 @@ const V2_REPLY_PLAIN_MAGIC: [u8; 4] = *b"SVR2";
 const V2_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const V2_REPLY_TIMEOUT: Duration = Duration::from_secs(8);
 const V2_DIRECT_TCP_TIMEOUT: Duration = Duration::from_millis(2400);
+const V2_KCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+const DIRECT_TCP_HEADSTART_DELAY: Duration = Duration::from_millis(250);
 const V2_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Returns true for Clash/Mihomo/Surge TUN Fake-IP space (`198.18.0.0/15`).
@@ -953,6 +955,46 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn is_local_signal_endpoint(endpoint: &str) -> bool {
+    let host = if let Some(ws) = parse_ws_url(endpoint) {
+        ws.host
+    } else {
+        let stripped = endpoint.strip_prefix("tcp://").unwrap_or(endpoint).trim();
+        if let Ok(sa) = stripped.parse::<SocketAddr>() {
+            sa.ip().to_string()
+        } else if let Some((h, _)) = stripped.rsplit_once(':') {
+            h.trim_matches(|c| c == '[' || c == ']').to_string()
+        } else {
+            stripped.to_string()
+        }
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback() || crate::stun_punch::is_lan_ip(ip))
+}
+
+/// Filters `direct_endpoints` for usable `udp://` socket addresses (skipping Fake-IP `198.18.0.0/15`).
+fn extract_udp_candidates(endpoints: &[String]) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for ep in endpoints {
+        let Some(raw) = ep.strip_prefix("udp://") else {
+            continue;
+        };
+        if let Ok(sa) = raw.trim().parse::<SocketAddr>() {
+            let norm = crate::stun_punch::normalize_socket_addr(sa);
+            if norm.port() == 0 || norm.ip().is_unspecified() || is_fake_tun_ip(norm.ip()) {
+                continue;
+            }
+            if !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
 /// Filters `direct_endpoints` for usable `tcp://` targets (skipping Fake-IP `198.18.0.0/15`).
 fn extract_tcp_candidates(endpoints: &[String]) -> Vec<String> {
     let mut out = Vec::new();
@@ -1012,6 +1054,30 @@ async fn race_direct_tcp(candidates: &[String]) -> Option<ProtocolTcpStream> {
     None
 }
 
+async fn try_udp_kcp_direct(
+    prepared: crate::stun_punch::PreparedUdpPunch,
+    udp_candidates: Vec<SocketAddr>,
+    host_sign_pk: [u8; 32],
+) -> Option<EstablishedTransport> {
+    let win = crate::stun_punch::punch_udp_candidates(prepared, &udp_candidates).await?;
+    let (stream, guard, sibling) = crate::kcp_transport::connect_kcp_over_udp(
+        win.socket,
+        win.peer,
+        win.is_lan,
+        V2_KCP_HANDSHAKE_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    Some(EstablishedTransport {
+        stream,
+        transport: TransportKind::DirectUdpKcp,
+        signed_id_pk: Vec::new(),
+        peer_ed25519_pk: Some(host_sign_pk),
+        kcp_guard: Some(guard),
+        kcp_sibling: Some(sibling),
+    })
+}
+
 async fn connect_byor_relay_v2(
     peer_id: &str,
     ticket: &RelayTicket,
@@ -1050,7 +1116,11 @@ async fn connect_byor_relay_v2(
     Ok(ProtocolTcpStream::from_tcp(rel)?)
 }
 
-/// Viewer-only Signal v2 connection attempt.
+/// Viewer-only Signal v2 connection attempt:
+/// 1) Pre-probes STUN & binds UDP sockets (IPv4 + optional global IPv6), attaching our
+///    UDP candidates in the Signal v2 request envelope so SolunarDesk 1.0.0 punches back.
+/// 2) Races UDP hole punch + KCP-over-UDP immediately against Direct TCP (250ms head-start for UDP).
+/// 3) Falls back to BYOR Relay v2 if both direct paths fail and the host supplied a `RelayTicket`.
 /// Returns `Ok(None)` if the peer is offline on Signal v2 (allowing clean fallback to legacy 0.6.5).
 pub async fn try_establish_signal_v2(
     peer_id: &str,
@@ -1058,7 +1128,17 @@ pub async fn try_establish_signal_v2(
     force_relay: bool,
 ) -> Result<Option<EstablishedTransport>, SignalError> {
     let endpoint = effective_signal_v2_endpoint(signal_server);
-    let mut conn = V2Conn::connect(&endpoint).await?;
+    let local_signal = is_local_signal_endpoint(&endpoint);
+
+    let (conn_res, prepared_udp) = if force_relay {
+        (V2Conn::connect(&endpoint).await, None)
+    } else {
+        tokio::join!(
+            V2Conn::connect(&endpoint),
+            crate::stun_punch::prepare_udp_punch(local_signal),
+        )
+    };
+    let mut conn = conn_res?;
 
     let msg_id = now_ms();
     let mut rng = rand::rngs::OsRng;
@@ -1069,6 +1149,17 @@ pub async fn try_establish_signal_v2(
     let ctrl_sk = BoxSecretKey::generate(&mut rng);
     let ctrl_pk = *ctrl_sk.public_key().as_bytes();
 
+    let controller_udp_csv = prepared_udp
+        .as_ref()
+        .map(|p| {
+            p.all_candidates()
+                .into_iter()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+
     let req = SignalEnvelope {
         to_id: peer_id.to_string(),
         from_id: viewer_id.clone(),
@@ -1078,7 +1169,7 @@ pub async fn try_establish_signal_v2(
         suite_id: SUITE_X25519,
         sig_alg: SIG_ALG_ED25519,
         kem_blob: ctrl_pk.to_vec(),
-        ciphertext: Vec::new(),
+        ciphertext: controller_udp_csv.into_bytes(),
     };
     conn.write_envelope(&req).await?;
 
@@ -1093,14 +1184,67 @@ pub async fn try_establish_signal_v2(
         open_x25519_host_reply(&viewer_id, peer_id, msg_id, &ctrl_pk, &ctrl_sk, &reply)?;
 
     if !force_relay {
+        let udp_candidates = extract_udp_candidates(&payload.direct_endpoints);
         let tcp_candidates = extract_tcp_candidates(&payload.direct_endpoints);
-        if let Some(stream) = race_direct_tcp(&tcp_candidates).await {
-            return Ok(Some(EstablishedTransport {
-                stream,
-                transport: TransportKind::DirectTcp,
-                signed_id_pk: Vec::new(),
-                peer_ed25519_pk: Some(host_sign_pk),
-            }));
+
+        let has_udp = prepared_udp.is_some() && !udp_candidates.is_empty();
+        let has_tcp = !tcp_candidates.is_empty();
+
+        match (prepared_udp, has_udp, has_tcp) {
+            (Some(prep), true, true) => {
+                let udp_fut = try_udp_kcp_direct(prep, udp_candidates, host_sign_pk);
+                let tcp_fut = async move {
+                    tokio::time::sleep(DIRECT_TCP_HEADSTART_DELAY).await;
+                    race_direct_tcp(&tcp_candidates).await.map(|stream| {
+                        EstablishedTransport {
+                            stream,
+                            transport: TransportKind::DirectTcp,
+                            signed_id_pk: Vec::new(),
+                            peer_ed25519_pk: Some(host_sign_pk),
+                            kcp_guard: None,
+                            kcp_sibling: None,
+                        }
+                    })
+                };
+                tokio::pin!(udp_fut);
+                tokio::pin!(tcp_fut);
+                let mut udp_done = false;
+                let mut tcp_done = false;
+                while !udp_done || !tcp_done {
+                    tokio::select! {
+                        res = &mut udp_fut, if !udp_done => {
+                            udp_done = true;
+                            if let Some(est) = res {
+                                return Ok(Some(est));
+                            }
+                        }
+                        res = &mut tcp_fut, if !tcp_done => {
+                            tcp_done = true;
+                            if let Some(est) = res {
+                                return Ok(Some(est));
+                            }
+                        }
+                    }
+                }
+            }
+            (Some(prep), true, false) => {
+                if let Some(est) = try_udp_kcp_direct(prep, udp_candidates, host_sign_pk).await {
+                    return Ok(Some(est));
+                }
+            }
+            (_, false, true) => {
+                if let Some(stream) = race_direct_tcp(&tcp_candidates).await {
+                    return Ok(Some(EstablishedTransport {
+                        stream,
+                        transport: TransportKind::DirectTcp,
+                        signed_id_pk: Vec::new(),
+                        peer_ed25519_pk: Some(host_sign_pk),
+                        kcp_guard: None,
+                        kcp_sibling: None,
+                    }));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1114,12 +1258,15 @@ pub async fn try_establish_signal_v2(
             transport: TransportKind::Relay,
             signed_id_pk: Vec::new(),
             peer_ed25519_pk: Some(host_sign_pk),
+            kcp_guard: None,
+            kcp_sibling: None,
         }));
     }
 
     Err(SignalError::Connect {
         addr: peer_id.to_string(),
-        detail: "Direct TCP candidates unreachable and host has no BYOR Relay v2".to_string(),
+        detail: "Direct UDP/KCP and TCP candidates unreachable and host has no BYOR Relay v2"
+            .to_string(),
     })
 }
 

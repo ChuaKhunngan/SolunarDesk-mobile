@@ -8,9 +8,11 @@ mod addr_mangle;
 mod blake2b;
 mod client;
 mod framing;
+pub mod kcp_transport;
 pub mod kernel;
 mod signal;
 pub mod signal_v2;
+pub mod stun_punch;
 mod wire;
 
 pub use client::spawn_session;

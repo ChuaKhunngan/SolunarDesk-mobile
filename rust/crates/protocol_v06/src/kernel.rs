@@ -25,6 +25,7 @@ pub enum VideoCodec {
 pub enum TransportKind {
     DirectIp,
     DirectTcp,
+    DirectUdpKcp,
     Relay,
 }
 
