@@ -1,6 +1,8 @@
 package com.solunardesk.solunardesk_mobile
 
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -16,10 +18,25 @@ class MainActivity : FlutterActivity() {
     private var videoRegistry: VideoDecoderRegistry? = null
     private var audioPlayer: AudioDecoderPlayer? = null
     private var secureStore: SecureCredentialStore? = null
+    private val hardwareInput = HardwareInputBridge()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestHighestRefreshRate()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (hardwareInput.handleKeyEvent(event)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (hardwareInput.handleGenericMotionEvent(event)) {
+            return true
+        }
+        return super.dispatchGenericMotionEvent(event)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -55,6 +72,23 @@ class MainActivity : FlutterActivity() {
                                 },
                             )
                         }
+                    }
+                    "attachSession" -> {
+                        val textureId = (call.argument<Number>("textureId"))?.toLong() ?: -1L
+                        val sessionHandle = (call.argument<Number>("sessionHandle"))?.toLong() ?: 0L
+                        result.success(registry.attachSession(textureId, sessionHandle))
+                    }
+                    "getSurfaceStats" -> {
+                        val textureId = (call.argument<Number>("textureId"))?.toLong() ?: -1L
+                        result.success(registry.getSurfaceStats(textureId))
+                    }
+                    "setActiveSessionHandle" -> {
+                        val handle = (call.argument<Number>("sessionHandle"))?.toLong() ?: 0L
+                        hardwareInput.activeSessionHandle = handle
+                        if (handle <= 0L) {
+                            hardwareInput.reset()
+                        }
+                        result.success(true)
                     }
                     "submitFrame" -> {
                         val textureId = (call.argument<Number>("textureId"))?.toLong() ?: -1L
@@ -152,6 +186,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        hardwareInput.activeSessionHandle = 0L
+        hardwareInput.reset()
         audioPlayer?.release()
         audioPlayer = null
         videoRegistry?.releaseAll()

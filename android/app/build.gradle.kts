@@ -1,7 +1,32 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("dev.flutter.flutter-gradle-plugin")
 }
+
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("key.properties")
+if (keystorePropertiesFile.exists()) {
+    FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
+}
+
+fun signingProp(propKey: String, envKey: String): String? {
+    val fromFile = keystoreProperties.getProperty(propKey)?.trim()
+    if (!fromFile.isNullOrEmpty()) return fromFile
+    val fromEnv = System.getenv(envKey)?.trim()
+    return if (fromEnv.isNullOrEmpty()) null else fromEnv
+}
+
+val releaseStorePath = signingProp("storeFile", "SOLUNAR_KEYSTORE_PATH")
+val releaseStorePassword = signingProp("storePassword", "SOLUNAR_KEYSTORE_PASSWORD")
+val releaseKeyAlias = signingProp("keyAlias", "SOLUNAR_KEY_ALIAS")
+val releaseKeyPassword = signingProp("keyPassword", "SOLUNAR_KEY_PASSWORD")
+val hasReleaseSigning = !releaseStorePath.isNullOrEmpty() &&
+    !releaseStorePassword.isNullOrEmpty() &&
+    !releaseKeyAlias.isNullOrEmpty() &&
+    !releaseKeyPassword.isNullOrEmpty()
 
 android {
     namespace = "com.solunardesk.solunardesk_mobile"
@@ -20,9 +45,16 @@ android {
         targetSdk = 36
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+    }
 
-        ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStorePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
         }
     }
 
@@ -30,7 +62,11 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 }

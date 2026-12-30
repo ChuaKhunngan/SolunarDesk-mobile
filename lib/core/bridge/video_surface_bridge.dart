@@ -12,6 +12,20 @@ class SurfaceCreateResult {
   final String codecName;
 }
 
+class SurfaceStats {
+  const SurfaceStats({
+    required this.renderedFrames,
+    required this.mimeType,
+    required this.isHardware,
+    required this.codecName,
+  });
+
+  final int renderedFrames;
+  final String mimeType;
+  final bool isHardware;
+  final String codecName;
+}
+
 /// Dart bridge to Android's zero-copy hardware-first MediaCodec -> SurfaceTexture renderer.
 class VideoSurfaceBridge {
   VideoSurfaceBridge._();
@@ -52,6 +66,51 @@ class VideoSurfaceBridge {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Attaches a native Rust session handle so Kotlin pulls video directly into
+  /// MediaCodec's direct ByteBuffer via JNI without touching Dart.
+  static Future<bool> attachSession({
+    required int textureId,
+    required int sessionHandle,
+  }) async {
+    try {
+      final ok = await _channel.invokeMethod<bool>('attachSession', {
+        'textureId': textureId,
+        'sessionHandle': sessionHandle,
+      });
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<SurfaceStats?> getSurfaceStats(int textureId) async {
+    try {
+      final result = await _channel.invokeMethod<dynamic>('getSurfaceStats', {
+        'textureId': textureId,
+      });
+      if (result is Map) {
+        return SurfaceStats(
+          renderedFrames: (result['renderedFrames'] as num?)?.toInt() ?? 0,
+          mimeType: (result['mimeType'] as String?) ?? 'video/avc',
+          isHardware: result['isHardware'] == true,
+          codecName: (result['codecName'] as String?) ?? '',
+        );
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Sets the active Rust session handle for Android hardware gamepad & physical keyboard pass-through.
+  static Future<void> setActiveSessionHandle(int sessionHandle) async {
+    try {
+      await _channel.invokeMethod<bool>('setActiveSessionHandle', {
+        'sessionHandle': sessionHandle,
+      });
+    } catch (_) {}
   }
 
   static Future<void> submitFrame({

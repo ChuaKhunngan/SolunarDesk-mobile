@@ -2,6 +2,8 @@
 
 pub mod crypto;
 pub mod ffi;
+#[cfg(target_os = "android")]
+pub mod jni_bridge;
 pub mod session;
 pub mod signal;
 pub mod slnp_client;

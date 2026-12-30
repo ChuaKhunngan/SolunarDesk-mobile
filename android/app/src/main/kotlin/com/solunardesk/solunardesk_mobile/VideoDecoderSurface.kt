@@ -23,15 +23,11 @@ data class SurfaceInitResult(
 
 /**
  * Zero-copy hardware-first video decoder pipeline for modern Android:
- * Encoded H.265 / H.264 / AV1 NAL units -> MediaCodec -> Surface -> FlutterTexture.
+ * Rust `mobile_core` queue -> JNI direct `ByteBuffer` -> MediaCodec -> Surface -> FlutterTexture.
  *
- * On physical devices, hardware-accelerated codecs are strictly prioritized for
- * power efficiency and thermal headroom, falling back to software only if all
- * hardware candidates fail initialization. On emulators (or when hardware decode
- * is explicitly disabled in Settings), software codecs are preferred for stability.
- *
- * All MediaCodec operations run on a dedicated single-thread worker so the
- * Android Main Thread (and Flutter UI / Back navigation) can never stall or ANR.
+ * When a native session handle is attached via [attachSession], a dedicated worker thread
+ * pulls encoded frames straight from Rust into `MediaCodec`'s direct input buffer with zero
+ * Dart/MethodChannel hop and zero `Uint8List` allocation.
  */
 class VideoDecoderRegistry(private val textureRegistry: TextureRegistry) {
     private val decoders = ConcurrentHashMap<Long, HardwareSurfaceDecoder>()
@@ -90,6 +86,16 @@ class VideoDecoderRegistry(private val textureRegistry: TextureRegistry) {
         }
     }
 
+    fun attachSession(textureId: Long, sessionHandle: Long): Boolean {
+        val decoder = decoders[textureId] ?: return false
+        decoder.attachSession(sessionHandle)
+        return true
+    }
+
+    fun getSurfaceStats(textureId: Long): Map<String, Any>? {
+        return decoders[textureId]?.getStats()
+    }
+
     fun submitAccessUnit(
         textureId: Long,
         payload: ByteArray,
@@ -120,6 +126,7 @@ class VideoDecoderRegistry(private val textureRegistry: TextureRegistry) {
             onComplete?.invoke()
             return
         }
+        decoder.stopNativePump()
         worker.execute {
             decoder.releaseCodecOnly()
             mainHandler.post {
@@ -132,6 +139,7 @@ class VideoDecoderRegistry(private val textureRegistry: TextureRegistry) {
     fun releaseAll() {
         val snapshot = decoders.values.toList()
         decoders.clear()
+        snapshot.forEach { it.stopNativePump() }
         worker.execute {
             snapshot.forEach { it.releaseCodecOnly() }
             mainHandler.post {
@@ -149,7 +157,7 @@ private data class CodecCandidate(
 
 private class HardwareSurfaceDecoder(
     private val textureEntry: TextureRegistry.SurfaceTextureEntry,
-    private val mimeType: String,
+    initialMimeType: String,
     width: Int,
     height: Int,
     private val preferHardware: Boolean,
@@ -157,6 +165,14 @@ private class HardwareSurfaceDecoder(
     companion object {
         private const val TAG = "SolunarVideo"
         private const val MAX_INPUT_BYTES = 4 * 1024 * 1024
+
+        fun wireCodecToMime(codecWire: Int): String = when (codecWire) {
+            2 -> "video/hevc"
+            3 -> "video/av01"
+            4 -> "video/x-vnd.on2.vp9"
+            5 -> "video/x-vnd.on2.vp8"
+            else -> "video/avc"
+        }
 
         fun isEmulator(): Boolean {
             val hw = Build.HARDWARE.lowercase()
@@ -234,22 +250,158 @@ private class HardwareSurfaceDecoder(
         }
     }
 
+    @Volatile
+    private var mimeType: String = initialMimeType
+
+    @Volatile
+    private var attachedSessionHandle: Long = 0L
+
+    @Volatile
+    private var pumpRunning: Boolean = false
+
+    private var pumpThread: Thread? = null
     private var codec: MediaCodec? = null
     private var outputSurface: Surface? = null
     private var currentWidth: Int = width.coerceAtLeast(320)
     private var currentHeight: Int = height.coerceAtLeast(240)
     private var awaitingKeyFrame: Boolean = true
+
+    @Volatile
     private var renderedFrames: Long = 0L
+
     private var loggedFirstKeyFrame: Boolean = false
     private var lastKeyFramePayload: ByteArray? = null
+
+    @Volatile
     private var released: Boolean = false
+
+    @Volatile
     private var activeIsHardware: Boolean = false
+
+    @Volatile
     private var activeCodecName: String = ""
+
     private val bufferInfo = MediaCodec.BufferInfo()
+    private val jniMeta = LongArray(4)
 
     fun initialize(): Pair<Boolean, String> {
         configure(currentWidth, currentHeight)
         return Pair(activeIsHardware, activeCodecName)
+    }
+
+    fun getStats(): Map<String, Any> = mapOf(
+        "renderedFrames" to renderedFrames,
+        "mimeType" to mimeType,
+        "isHardware" to activeIsHardware,
+        "codecName" to activeCodecName,
+    )
+
+    fun attachSession(sessionHandle: Long) {
+        attachedSessionHandle = sessionHandle
+        if (sessionHandle <= 0L) {
+            stopNativePump()
+            return
+        }
+        if (!NativeMediaBridge.ensureLoaded()) {
+            Log.w(TAG, "libmobile_core.so not loaded; native video pump skipped")
+            return
+        }
+        synchronized(this) {
+            if (released || pumpRunning) return
+            pumpRunning = true
+            pumpThread = Thread({ runNativePumpLoop() }, "SolunarVideoPump").apply {
+                isDaemon = true
+                priority = Thread.MAX_PRIORITY - 1
+                start()
+            }
+        }
+    }
+
+    fun stopNativePump() {
+        pumpRunning = false
+        attachedSessionHandle = 0L
+        pumpThread?.interrupt()
+        pumpThread = null
+    }
+
+    private fun runNativePumpLoop() {
+        Log.i(TAG, "Zero-copy JNI video pump started (mime=$mimeType)")
+        while (pumpRunning && !released) {
+            val handle = attachedSessionHandle
+            if (handle <= 0L) {
+                try {
+                    Thread.sleep(8)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                continue
+            }
+            val nextCodecWire = NativeMediaBridge.peekVideoCodec(handle)
+            if (nextCodecWire == 0) {
+                try {
+                    Thread.sleep(2)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                continue
+            }
+            val targetMime = wireCodecToMime(nextCodecWire)
+            pumpSingleFrameZeroCopy(handle, targetMime)
+        }
+        Log.i(TAG, "Zero-copy JNI video pump stopped")
+    }
+
+    @Synchronized
+    private fun pumpSingleFrameZeroCopy(handle: Long, targetMime: String) {
+        if (released) return
+        if (targetMime != mimeType || codec == null) {
+            mimeType = targetMime
+            loggedFirstKeyFrame = false
+            configure(currentWidth, currentHeight)
+        }
+        val mediaCodec = codec ?: return
+        try {
+            val inputIndex = mediaCodec.dequeueInputBuffer(8_000)
+            if (inputIndex < 0) {
+                drainOutput(mediaCodec)
+                return
+            }
+            val inputBuffer: ByteBuffer? = mediaCodec.getInputBuffer(inputIndex)
+            if (inputBuffer == null || !inputBuffer.isDirect) {
+                mediaCodec.queueInputBuffer(inputIndex, 0, 0, 0L, 0)
+                return
+            }
+            inputBuffer.clear()
+            val popped = NativeMediaBridge.pollVideoIntoDirectBuffer(handle, inputBuffer, jniMeta)
+            if (!popped) {
+                mediaCodec.queueInputBuffer(inputIndex, 0, 0, 0L, 0)
+                drainOutput(mediaCodec)
+                return
+            }
+            val isKey = jniMeta[1] != 0L
+            val ptsUs = jniMeta[2]
+            val byteLen = jniMeta[3].toInt().coerceIn(0, inputBuffer.capacity())
+            if (isKey && !loggedFirstKeyFrame) {
+                loggedFirstKeyFrame = true
+                Log.i(
+                    TAG,
+                    "Zero-copy first keyframe ($mimeType, hw=$activeIsHardware, codec=$activeCodecName) size=$byteLen",
+                )
+            }
+            if (awaitingKeyFrame && !isKey) {
+                mediaCodec.queueInputBuffer(inputIndex, 0, 0, 0L, 0)
+                return
+            }
+            val flags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+            mediaCodec.queueInputBuffer(inputIndex, 0, byteLen, ptsUs, flags)
+            if (isKey) {
+                awaitingKeyFrame = false
+            }
+            drainOutput(mediaCodec)
+        } catch (e: Throwable) {
+            Log.w(TAG, "Zero-copy decode error (${e.message}), reconfiguring $mimeType")
+            configure(currentWidth, currentHeight)
+        }
     }
 
     @Synchronized
@@ -259,7 +411,6 @@ private class HardwareSurfaceDecoder(
         currentWidth = width.coerceAtLeast(320)
         currentHeight = height.coerceAtLeast(240)
         awaitingKeyFrame = true
-        renderedFrames = 0L
 
         val surface = Surface(textureEntry.surfaceTexture())
         outputSurface = surface
@@ -454,6 +605,7 @@ private class HardwareSurfaceDecoder(
     @Synchronized
     fun releaseCodecOnly() {
         released = true
+        stopNativePump()
         releaseCodecOnlyInternal()
     }
 

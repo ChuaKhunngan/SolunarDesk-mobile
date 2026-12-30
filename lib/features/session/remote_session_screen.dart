@@ -72,14 +72,15 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
   int _surfaceHeight = 1080;
   bool _receivedVideo = false;
   bool _surfaceBusy = false;
-  bool _pumping = false;
+  bool _pumpingAudio = false;
+  int _surfaceStatTick = 0;
 
   Offset _cursorNorm = const Offset(0.5, 0.5);
   final ValueNotifier<double> _zoomNotifier = ValueNotifier<double>(1.0);
 
   SessionTelemetry? _telemetry;
   Timer? _telemetryTimer;
-  Timer? _mediaPumpTimer;
+  Timer? _audioPumpTimer;
 
   @override
   void initState() {
@@ -112,9 +113,9 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
       const Duration(milliseconds: 500),
       (_) => _pollTelemetry(),
     );
-    _mediaPumpTimer = Timer.periodic(
-      const Duration(milliseconds: 4),
-      (_) => _pumpMediaFrames(),
+    _audioPumpTimer = Timer.periodic(
+      const Duration(milliseconds: 10),
+      (_) => _pumpAudioFrames(),
     );
   }
 
@@ -143,8 +144,18 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
       directIpOnly: widget.directIpOnly,
       preferredCodec: _preferredCodec,
     );
-    if (_muted && _sessionHandle != 0) {
-      MobileCoreBridge.instance.setAudioMuted(_sessionHandle, true);
+    if (_sessionHandle != 0) {
+      VideoSurfaceBridge.setActiveSessionHandle(_sessionHandle);
+      if (_muted) {
+        MobileCoreBridge.instance.setAudioMuted(_sessionHandle, true);
+      }
+      final tid = _textureId;
+      if (tid != null) {
+        VideoSurfaceBridge.attachSession(
+          textureId: tid,
+          sessionHandle: _sessionHandle,
+        );
+      }
     }
   }
 
@@ -320,42 +331,22 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
         _surfaceWidth = width;
         _surfaceHeight = height;
       });
+      if (id != null && _sessionHandle != 0) {
+        await VideoSurfaceBridge.attachSession(
+          textureId: id,
+          sessionHandle: _sessionHandle,
+        );
+      }
     } finally {
       _surfaceBusy = false;
     }
   }
 
-  Future<void> _pumpMediaFrames() async {
-    if (_pumping || _surfaceBusy || _sessionHandle == 0 || !mounted) return;
-    _pumping = true;
+  Future<void> _pumpAudioFrames() async {
+    if (_pumpingAudio || _sessionHandle == 0 || !mounted) return;
+    _pumpingAudio = true;
     try {
       final bridge = MobileCoreBridge.instance;
-
-      for (var i = 0; i < 4; i++) {
-        final pkt = bridge.pollVideoFrame(_sessionHandle);
-        if (pkt == null) break;
-
-        if (pkt.mimeType != _surfaceMimeType) {
-          await _initVideoSurface(
-            mimeType: pkt.mimeType,
-            width: _surfaceWidth,
-            height: _surfaceHeight,
-          );
-        }
-        final tid = _textureId;
-        if (tid != null) {
-          await VideoSurfaceBridge.submitFrame(
-            textureId: tid,
-            data: pkt.bytes,
-            ptsUs: pkt.ptsUs,
-            isKey: pkt.keyframe,
-          );
-          if (!_receivedVideo && mounted) {
-            setState(() => _receivedVideo = true);
-          }
-        }
-      }
-
       for (var i = 0; i < 4; i++) {
         final audio = bridge.pollAudioFrame(_sessionHandle);
         if (audio == null) break;
@@ -367,8 +358,28 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
           );
         }
       }
+      if (!_receivedVideo && _textureId != null && (++_surfaceStatTick % 6 == 0)) {
+        await _syncSurfaceStats();
+      }
     } finally {
-      _pumping = false;
+      _pumpingAudio = false;
+    }
+  }
+
+  Future<void> _syncSurfaceStats() async {
+    final tid = _textureId;
+    if (tid == null || !mounted) return;
+    final stats = await VideoSurfaceBridge.getSurfaceStats(tid);
+    if (stats == null || !mounted) return;
+    final hasVideo = stats.renderedFrames > 0;
+    if ((hasVideo && !_receivedVideo) ||
+        stats.mimeType != _surfaceMimeType ||
+        stats.isHardware != _isHardwareDecode) {
+      setState(() {
+        if (hasVideo) _receivedVideo = true;
+        _surfaceMimeType = stats.mimeType;
+        _isHardwareDecode = stats.isHardware;
+      });
     }
   }
 
@@ -383,8 +394,9 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     _zoomNotifier.dispose();
-    _mediaPumpTimer?.cancel();
+    _audioPumpTimer?.cancel();
     _telemetryTimer?.cancel();
+    VideoSurfaceBridge.setActiveSessionHandle(0);
     VideoSurfaceBridge.setKeepScreenOn(false);
     AudioPlayerBridge.release();
     if (_textureId != null) {
@@ -487,6 +499,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
     }
 
     setState(() => _telemetry = snap);
+    unawaited(_syncSurfaceStats());
   }
 
   void _changeScene(ScenePolicy policy) {

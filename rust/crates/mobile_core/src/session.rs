@@ -682,6 +682,13 @@ impl SessionRegistry {
         true
     }
 
+    pub fn peek_video_codec(&self, id: u64) -> Option<VideoCodec> {
+        let map = self.sessions.lock().expect("session registry poisoned");
+        let session = map.get(&id)?;
+        let guard = session.state.lock().expect("session state poisoned");
+        guard.video_queue.front().map(|f| f.codec)
+    }
+
     pub fn poll_video_frame(&self, id: u64) -> Option<EncodedFrame> {
         let map = self.sessions.lock().expect("session registry poisoned");
         let session = map.get(&id)?;

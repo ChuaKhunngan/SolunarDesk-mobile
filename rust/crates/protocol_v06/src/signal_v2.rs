@@ -408,12 +408,15 @@ pub fn open_x25519_host_reply(
 fn tls_client_config() -> Arc<ClientConfig> {
     static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     CFG.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        #[allow(deprecated)] // ring avoids C-compiler NDK deps; PQ ML-KEM-768 runs at SLNP layer
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
         let roots = RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
         Arc::new(
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("ring TLS protocol versions")
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         )

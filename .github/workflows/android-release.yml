@@ -1,0 +1,106 @@
+name: Android GitHub Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.9.2)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK 28
+        uses: android-actions/setup-android@v3
+      - name: Install NDK 28.2.13676358
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "ndk;28.2.13676358" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Set up Rust & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Decode release keystore (optional)
+        if: ${{ secrets.SOLUNAR_KEYSTORE_BASE64 != '' }}
+        env:
+          KEYSTORE_B64: ${{ secrets.SOLUNAR_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 --decode > "${{ github.workspace }}/android/solunar-release.jks"
+          echo "SOLUNAR_KEYSTORE_PATH=${{ github.workspace }}/android/solunar-release.jks" >> "$GITHUB_ENV"
+
+      - name: Build Rust mobile_core (.so)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+        run: |
+          cd rust
+          cargo test --workspace
+          cargo ndk -t arm64-v8a -t x86_64 -o ../android/app/src/main/jniLibs build -p mobile_core --release
+
+      - name: Run Flutter checks & tests
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+
+      - name: Build Release APKs (split-per-abi + universal)
+        env:
+          SOLUNAR_KEYSTORE_PASSWORD: ${{ secrets.SOLUNAR_KEYSTORE_PASSWORD }}
+          SOLUNAR_KEY_ALIAS: ${{ secrets.SOLUNAR_KEY_ALIAS }}
+          SOLUNAR_KEY_PASSWORD: ${{ secrets.SOLUNAR_KEY_PASSWORD }}
+        run: |
+          flutter build apk --release --split-per-abi --target-platform=android-arm64,android-x64
+          flutter build apk --release --target-platform=android-arm64,android-x64
+
+      - name: Package dist/ artifacts & SHA256SUMS.txt
+        run: |
+          VERSION=$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d+ -f1)
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/SolunarDesk-mobile-v${VERSION}-android-arm64-v8a.apk"
+          cp build/app/outputs/flutter-apk/app-x86_64-release.apk "dist/SolunarDesk-mobile-v${VERSION}-android-x86_64.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/SolunarDesk-mobile-v${VERSION}-android-universal.apk"
+          (cd dist && sha256sum SolunarDesk-mobile-*.apk > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: solunardesk-mobile-apks
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') || startsWith(github.ref_name, 'v0.') }}
+          files: |
+            dist/SolunarDesk-mobile-*.apk
+            dist/SHA256SUMS.txt
