@@ -491,7 +491,7 @@ async fn authenticate_session(
                     &cfg.client_id,
                     &cfg.client_name,
                     session_id,
-                    "0.9.1",
+                    "1.0.0",
                     cfg.preferred_codec,
                     cfg.max_fps,
                     cfg.image_quality,

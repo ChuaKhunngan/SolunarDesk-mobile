@@ -1096,7 +1096,7 @@ mod tests {
             "mob",
             "Android",
             42,
-            "0.9.1",
+            "1.0.0",
             VideoCodec::H264,
             60,
             3,

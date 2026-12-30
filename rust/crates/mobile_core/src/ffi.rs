@@ -30,7 +30,7 @@ pub struct NativeAudioFrame {
 
 #[no_mangle]
 pub extern "C" fn sm_core_version() -> u32 {
-    0x0009_0100 // v0.9.1 (pre-1.0.0 release candidate aligned with Desktop 1.0.0)
+    0x0100_0000 // v1.0.0 aligned with SolunarDesk Desktop 1.0.0
 }
 
 /// Opens a viewer session and returns a non-zero session handle (0 on invalid input).

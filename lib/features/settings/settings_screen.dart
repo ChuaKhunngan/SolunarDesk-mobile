@@ -423,7 +423,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 const SolunarBrandMark(size: 26),
                 const SizedBox(width: 12),
                 Text(
-                  '${s.t('brand')} v0.9.1',
+                  '${s.t('brand')} v1.0.0',
                   style: TextStyle(
                     color: p.text,
                     fontSize: 14,

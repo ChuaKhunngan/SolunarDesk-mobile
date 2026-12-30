@@ -179,6 +179,8 @@ class AppStrings {
     'toast_lock_sent': 'Lock screen command sent',
     'toast_cad_sent': 'Ctrl+Alt+Del sent',
     'toast_restart_sent': 'Restart command sent',
+    'gesture_tip': 'Tap click · Long-press right-click · 2-finger scroll/zoom · 3-finger keys',
+    'got_it': 'Got it',
     'version': 'Version',
     'license': 'MPL-2.0',
   };
@@ -329,6 +331,8 @@ class AppStrings {
     'toast_lock_sent': '已发送锁屏指令',
     'toast_cad_sent': '已发送 Ctrl+Alt+Del',
     'toast_restart_sent': '已发送重启指令',
+    'gesture_tip': '直触点击 · 长按右键 · 双指滚动/缩放 · 三指键盘 · 悬浮球隐私屏',
+    'got_it': '知道了',
     'version': '版本',
     'license': 'MPL-2.0',
   };
@@ -479,6 +483,8 @@ class AppStrings {
     'toast_lock_sent': '已傳送鎖定指令',
     'toast_cad_sent': '已傳送 Ctrl+Alt+Del',
     'toast_restart_sent': '已傳送重新啟動指令',
+    'gesture_tip': '直觸點擊 · 長按右鍵 · 雙指捲動/縮放 · 三指鍵盤 · 懸浮球隱私螢幕',
+    'got_it': '知道了',
     'version': '版本',
     'license': 'MPL-2.0',
   };
@@ -629,6 +635,8 @@ class AppStrings {
     'toast_lock_sent': 'ロックコマンドを送信しました',
     'toast_cad_sent': 'Ctrl+Alt+Del を送信しました',
     'toast_restart_sent': '再起動コマンドを送信しました',
+    'gesture_tip': 'タップ左クリック・長押し右クリック・2本指スクロール/ズーム・3本指キーボード',
+    'got_it': '了解',
     'version': 'バージョン',
     'license': 'MPL-2.0',
   };
@@ -779,6 +787,8 @@ class AppStrings {
     'toast_lock_sent': '잠금 명령 전송됨',
     'toast_cad_sent': 'Ctrl+Alt+Del 전송됨',
     'toast_restart_sent': '재부팅 명령 전송됨',
+    'gesture_tip': '탭 좌클릭 · 길게 우클릭 · 두 손가락 스크롤/줌 · 세 손가락 키보드',
+    'got_it': '확인',
     'version': '버전',
     'license': 'MPL-2.0',
   };
@@ -929,6 +939,8 @@ class AppStrings {
     'toast_lock_sent': 'Comando de bloqueo enviado',
     'toast_cad_sent': 'Ctrl+Alt+Del enviado',
     'toast_restart_sent': 'Comando de reinicio enviado',
+    'gesture_tip': 'Tocar clic · Mantener clic der. · 2 dedos scroll/zoom · 3 dedos teclado',
+    'got_it': 'Entendido',
     'version': 'Versión',
     'license': 'MPL-2.0',
   };

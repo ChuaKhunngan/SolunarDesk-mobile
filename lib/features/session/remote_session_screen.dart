@@ -4,6 +4,7 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/bridge/audio_player_bridge.dart';
 import '../../core/bridge/mobile_core_bridge.dart';
@@ -57,6 +58,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
   bool _muteRemoteSpeakers = false;
   bool _viewOnly = false;
   bool _autoPrivacyApplied = false;
+  bool _showGestureTip = false;
   bool _peerMetaSynced = false;
   String _remotePlatform = '';
 
@@ -116,6 +118,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
       AudioPlayerBridge.setMuted(true);
     }
 
+    _loadGestureTipState();
     _bootstrapSession();
     _telemetryTimer = Timer.periodic(
       const Duration(milliseconds: 500),
@@ -125,6 +128,20 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
       const Duration(milliseconds: 10),
       (_) => _pumpAudioFrames(),
     );
+  }
+
+  Future<void> _loadGestureTipState() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    if (!(prefs.getBool('solunar_gesture_tip_seen_v1') ?? false)) {
+      setState(() => _showGestureTip = true);
+    }
+  }
+
+  Future<void> _dismissGestureTip() async {
+    setState(() => _showGestureTip = false);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('solunar_gesture_tip_seen_v1', true);
   }
 
   Future<void> _bootstrapSession() async {
@@ -603,7 +620,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
     }
     final s = AppStringsScope.of(context);
     _showTransientToast(
-      next ? s.t('notice_lock_end_on') : s.t('notice_lock_end_off'),
+      next ? s.t('toast_lock_after_on') : s.t('toast_lock_after_off'),
     );
   }
 
@@ -622,7 +639,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
     }
     final s = AppStringsScope.of(context);
     _showTransientToast(
-      next ? s.t('notice_remote_mute_on') : s.t('notice_remote_mute_off'),
+      next ? s.t('toast_mute_remote_on') : s.t('toast_mute_remote_off'),
     );
   }
 
@@ -639,7 +656,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
     VideoSurfaceBridge.setActiveSessionHandle(next ? 0 : _sessionHandle);
     final s = AppStringsScope.of(context);
     _showTransientToast(
-      next ? s.t('notice_view_only_on') : s.t('notice_view_only_off'),
+      next ? s.t('toast_view_only_on') : s.t('toast_view_only_off'),
     );
   }
 
@@ -667,8 +684,8 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(s.t('restart_confirm_title')),
-        content: Text(s.t('restart_confirm_body')),
+        title: Text(s.t('restart_remote_title')),
+        content: Text(s.t('restart_remote_confirm')),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
@@ -679,20 +696,20 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
               backgroundColor: const Color(0xFFD93848),
             ),
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text(s.t('restart_confirm_action')),
+            child: Text(s.t('restart_action')),
           ),
         ],
       ),
     );
     if (ok == true && mounted && _sessionHandle != 0) {
       MobileCoreBridge.instance.restartRemoteDevice(_sessionHandle);
-      _showTransientToast(s.t('notice_restart_sent'));
+      _showTransientToast(s.t('toast_restart_sent'));
     }
   }
 
   void _togglePcKeyboard() {
     if (_viewOnly) {
-      _showTransientToast(AppStringsScope.of(context).t('notice_view_only_on'));
+      _showTransientToast(AppStringsScope.of(context).t('toast_view_only_on'));
       return;
     }
     setState(() {
@@ -1000,7 +1017,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
                                   ),
                                 ),
                                 child: Text(
-                                  s.t('badge_privacy'),
+                                  s.t('privacy_mode'),
                                   style: const TextStyle(
                                     color: Color(0xFFD5D4FF),
                                     fontSize: 10,
@@ -1027,7 +1044,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
                                   ),
                                 ),
                                 child: Text(
-                                  s.t('badge_view_only'),
+                                  s.t('view_only_badge'),
                                   style: const TextStyle(
                                     color: Color(0xFFFCD34D),
                                     fontSize: 10,
@@ -1324,7 +1341,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
             onSelectKeyboardMode: (mode) {
               if (mode != null && _viewOnly) {
                 _showTransientToast(
-                  AppStringsScope.of(context).t('notice_view_only_on'),
+                  AppStringsScope.of(context).t('toast_view_only_on'),
                 );
                 return;
               }
@@ -1347,12 +1364,93 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
             onToggleMuteRemoteSpeakers: _toggleMuteRemoteSpeakers,
             onToggleViewOnly: _toggleViewOnly,
             onLockScreenNow: () =>
-                _sendSpecialControlKey(0xF101, 'notice_lock_sent'),
+                _sendSpecialControlKey(0xF101, 'toast_lock_sent'),
             onSendCtrlAltDel: () =>
-                _sendSpecialControlKey(0xF100, 'notice_cad_sent'),
+                _sendSpecialControlKey(0xF100, 'toast_cad_sent'),
             onRestartRemote: _confirmRestartRemote,
             onDisconnect: () => Navigator.of(context).pop(),
           ),
+
+          if (_showGestureTip &&
+              _receivedVideo &&
+              _keyboardMode == null &&
+              !_dockExpanded &&
+              !_showBackToast &&
+              _statusToastText == null)
+            Positioned(
+              left: 16,
+              right: 16,
+              bottom: 24,
+              child: SafeArea(
+                top: false,
+                child: Center(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(14),
+                    child: BackdropFilter(
+                      filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                      child: Container(
+                        constraints: const BoxConstraints(maxWidth: 520),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 9,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xE0111622),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: const Color(0xFF6E6BFF)
+                                .withValues(alpha: 0.55),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.touch_app_rounded,
+                              size: 16,
+                              color: Color(0xFF8582FF),
+                            ),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: Text(
+                                s.t('gesture_tip'),
+                                style: const TextStyle(
+                                  color: Color(0xFFF3F6FC),
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            GestureDetector(
+                              onTap: _dismissGestureTip,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF6E6BFF),
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  s.t('got_it'),
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
 
           if (_showBackToast || _statusToastText != null)
             Positioned(
