@@ -120,6 +120,23 @@ typedef _OpenDart = int Function(
   bool,
 );
 
+typedef _OpenExNative = ffi.Uint64 Function(
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+  ffi.Uint8,
+  ffi.Bool,
+  ffi.Uint8,
+);
+typedef _OpenExDart = int Function(
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+  int,
+  bool,
+  int,
+);
+
 typedef _CloseNative = ffi.Bool Function(ffi.Uint64);
 typedef _CloseDart = bool Function(int);
 
@@ -226,6 +243,7 @@ class MobileCoreBridge {
 
   bool _nativeReady = false;
   _OpenDart? _open;
+  _OpenExDart? _openEx;
   _CloseDart? _close;
   _SetSceneDart? _setScene;
   _SetMutedDart? _setAudioMuted;
@@ -259,6 +277,9 @@ class MobileCoreBridge {
         return;
       }
       _open = lib.lookupFunction<_OpenNative, _OpenDart>('sm_session_open');
+      _openEx = lib.lookupFunction<_OpenExNative, _OpenExDart>(
+        'sm_session_open_ex',
+      );
       _close = lib.lookupFunction<_CloseNative, _CloseDart>('sm_session_close');
       _setScene = lib.lookupFunction<_SetSceneNative, _SetSceneDart>(
         'sm_session_set_scene',
@@ -326,12 +347,23 @@ class MobileCoreBridge {
     required String signalServer,
     required ScenePolicy scene,
     required bool directIpOnly,
+    int preferredCodec = 1,
   }) {
-    if (_nativeReady && _open != null) {
+    if (_nativeReady && (_openEx != null || _open != null)) {
       final targetPtr = target.toNativeUtf8();
       final passwordPtr = password.toNativeUtf8();
       final signalPtr = signalServer.toNativeUtf8();
       try {
+        if (_openEx != null) {
+          return _openEx!(
+            targetPtr,
+            passwordPtr,
+            signalPtr,
+            scene.wireCode,
+            directIpOnly,
+            preferredCodec,
+          );
+        }
         return _open!(
           targetPtr,
           passwordPtr,

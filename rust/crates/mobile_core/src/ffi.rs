@@ -30,7 +30,7 @@ pub struct NativeAudioFrame {
 
 #[no_mangle]
 pub extern "C" fn sm_core_version() -> u32 {
-    0x0005_0000 // v0.5.0 (Live OptionMessage, bidirectional clipboard, IDR catch-up)
+    0x0006_0000 // v0.6.0 (Adaptive HW HEVC negotiation, WakeLock, latest-frame render)
 }
 
 /// Opens a viewer session and returns a non-zero session handle (0 on invalid input).
@@ -44,6 +44,29 @@ pub unsafe extern "C" fn sm_session_open(
     signal_utf8: *const c_char,
     scene_wire: u8,
     direct_ip_only: bool,
+) -> u64 {
+    sm_session_open_ex(
+        target_utf8,
+        password_utf8,
+        signal_utf8,
+        scene_wire,
+        direct_ip_only,
+        1,
+    )
+}
+
+/// Extended session opener allowing platform-probed codec selection (1=H264, 2=H265, 3=AV1).
+///
+/// # Safety
+/// `target_utf8`, `password_utf8`, and `signal_utf8` must be valid NUL-terminated C strings or null.
+#[no_mangle]
+pub unsafe extern "C" fn sm_session_open_ex(
+    target_utf8: *const c_char,
+    password_utf8: *const c_char,
+    signal_utf8: *const c_char,
+    scene_wire: u8,
+    direct_ip_only: bool,
+    preferred_codec: u8,
 ) -> u64 {
     if target_utf8.is_null() {
         return 0;
@@ -76,6 +99,7 @@ pub unsafe extern "C" fn sm_session_open(
         signal_server: signal,
         scene,
         direct_ip_only,
+        preferred_codec,
     })
 }
 

@@ -61,4 +61,23 @@ class VideoSurfaceBridge {
       });
     } catch (_) {}
   }
+
+  /// Queries Android hardware decoder capabilities: 1=H.264, 2=H.265 (HEVC).
+  static Future<int> queryPreferredCodec() async {
+    try {
+      final result = await _channel.invokeMethod<num>('queryPreferredCodec');
+      return result?.toInt() ?? 1;
+    } catch (_) {
+      return 1;
+    }
+  }
+
+  /// Toggles Android FLAG_KEEP_SCREEN_ON while a remote desktop session is active.
+  static Future<void> setKeepScreenOn(bool enable) async {
+    try {
+      await _channel.invokeMethod<bool>('setKeepScreenOn', {
+        'enable': enable,
+      });
+    } catch (_) {}
+  }
 }

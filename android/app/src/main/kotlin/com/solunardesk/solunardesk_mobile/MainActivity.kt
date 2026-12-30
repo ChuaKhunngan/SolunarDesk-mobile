@@ -68,6 +68,18 @@ class MainActivity : FlutterActivity() {
                             result.success(true)
                         }
                     }
+                    "queryPreferredCodec" -> {
+                        result.success(registry.queryPreferredCodec())
+                    }
+                    "setKeepScreenOn" -> {
+                        val enable = call.argument<Boolean>("enable") ?: false
+                        if (enable) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
+                        result.success(true)
+                    }
                     else -> result.notImplemented()
                 }
             }

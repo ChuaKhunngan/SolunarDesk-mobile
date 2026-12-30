@@ -28,6 +28,33 @@ class VideoDecoderRegistry(private val textureRegistry: TextureRegistry) {
         Thread(runnable, "SolunarVideoDecoder").apply { isDaemon = true }
     }
 
+    /**
+     * Returns preferred codec wire code: 1=H264, 2=H265 (HEVC).
+     * Emulators stay on H.264 for software codec stability; physical Android devices
+     * automatically prefer hardware-accelerated HEVC when available (~40% lower bitrate).
+     */
+    fun queryPreferredCodec(): Int {
+        if (HardwareSurfaceDecoder.isEmulator()) {
+            return 1
+        }
+        return try {
+            val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            val hasHwHevc = infos.any { info ->
+                !info.isEncoder &&
+                    info.supportedTypes.any { it.equals("video/hevc", ignoreCase = true) } &&
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        info.isHardwareAccelerated
+                    } else {
+                        !info.name.startsWith("OMX.google.", ignoreCase = true) &&
+                            !info.name.startsWith("c2.android.", ignoreCase = true)
+                    }
+            }
+            if (hasHwHevc) 2 else 1
+        } catch (_: Throwable) {
+            1
+        }
+    }
+
     fun createSurface(
         mimeType: String,
         width: Int,
@@ -115,7 +142,7 @@ private class HardwareSurfaceDecoder(
         private const val TAG = "SolunarVideo"
         private const val MAX_INPUT_BYTES = 4 * 1024 * 1024
 
-        private fun isEmulator(): Boolean {
+        fun isEmulator(): Boolean {
             val hw = Build.HARDWARE.lowercase()
             val fp = Build.FINGERPRINT.lowercase()
             val model = Build.MODEL.lowercase()
@@ -293,20 +320,31 @@ private class HardwareSurfaceDecoder(
 
     private fun drainOutput(mediaCodec: MediaCodec) {
         val waitUs = if (renderedFrames == 0L) 2_000L else 0L
+        var latestIndex = -1
         while (true) {
-            val outputIndex = mediaCodec.dequeueOutputBuffer(bufferInfo, waitUs)
+            val outputIndex = mediaCodec.dequeueOutputBuffer(
+                bufferInfo,
+                if (latestIndex == -1) waitUs else 0L,
+            )
             if (outputIndex >= 0) {
-                mediaCodec.releaseOutputBuffer(outputIndex, true)
-                renderedFrames++
-                if (renderedFrames == 1L) {
-                    Log.i(TAG, "First decoded frame rendered to SurfaceTexture ($mimeType)")
-                } else if (renderedFrames % 120L == 0L) {
-                    Log.i(TAG, "Rendered $renderedFrames frames ($mimeType)")
+                if (latestIndex >= 0) {
+                    // Drop superseded output buffer so glass-to-glass latency stays minimal.
+                    mediaCodec.releaseOutputBuffer(latestIndex, false)
                 }
+                latestIndex = outputIndex
             } else if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 Log.i(TAG, "Output format changed: ${mediaCodec.outputFormat}")
             } else {
                 break
+            }
+        }
+        if (latestIndex >= 0) {
+            mediaCodec.releaseOutputBuffer(latestIndex, true)
+            renderedFrames++
+            if (renderedFrames == 1L) {
+                Log.i(TAG, "First decoded frame rendered to SurfaceTexture ($mimeType)")
+            } else if (renderedFrames % 120L == 0L) {
+                Log.i(TAG, "Rendered $renderedFrames frames ($mimeType)")
             }
         }
     }

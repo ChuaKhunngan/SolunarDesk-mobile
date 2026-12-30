@@ -37,7 +37,8 @@ class RemoteSessionScreen extends ConsumerStatefulWidget {
 
 class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
     with WidgetsBindingObserver {
-  late int _sessionHandle;
+  int _sessionHandle = 0;
+  int _preferredCodec = 1;
   late ScenePolicy _scene;
   late TouchInputMode _touchMode;
   late bool _showHud;
@@ -91,14 +92,14 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
       DeviceOrientation.landscapeRight,
     ]);
 
+    VideoSurfaceBridge.setKeepScreenOn(true);
+
     final settings = ref.read(viewerSettingsProvider);
     _scene = widget.initialScene;
     _touchMode = settings.touchMode;
     _showHud = settings.showHudByDefault;
 
-    _openNativeSession();
-    _initVideoSurface();
-    _pollTelemetry();
+    _bootstrapSession();
     _telemetryTimer = Timer.periodic(
       const Duration(milliseconds: 500),
       (_) => _pollTelemetry(),
@@ -107,6 +108,17 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
       const Duration(milliseconds: 4),
       (_) => _pumpMediaFrames(),
     );
+  }
+
+  Future<void> _bootstrapSession() async {
+    final codec = await VideoSurfaceBridge.queryPreferredCodec();
+    if (!mounted) return;
+    _preferredCodec = codec;
+    _openNativeSession();
+    await _initVideoSurface(
+      mimeType: codec == 2 ? 'video/hevc' : 'video/avc',
+    );
+    _pollTelemetry();
   }
 
   void _openNativeSession() {
@@ -118,6 +130,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
       signalServer: settings.signalServer,
       scene: _scene,
       directIpOnly: widget.directIpOnly,
+      preferredCodec: _preferredCodec,
     );
   }
 
@@ -128,7 +141,9 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
       _autoReconnectAttempts = 0;
       HapticFeedback.mediumImpact();
     }
-    MobileCoreBridge.instance.closeSession(_sessionHandle);
+    if (_sessionHandle != 0) {
+      MobileCoreBridge.instance.closeSession(_sessionHandle);
+    }
     setState(() {
       _receivedVideo = false;
       _telemetry = null;
@@ -218,7 +233,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
   }
 
   Future<void> _pumpMediaFrames() async {
-    if (_pumping || _surfaceBusy || !mounted) return;
+    if (_pumping || _surfaceBusy || _sessionHandle == 0 || !mounted) return;
     _pumping = true;
     try {
       final bridge = MobileCoreBridge.instance;
@@ -277,15 +292,34 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
     _zoomNotifier.dispose();
     _mediaPumpTimer?.cancel();
     _telemetryTimer?.cancel();
+    VideoSurfaceBridge.setKeepScreenOn(false);
     AudioPlayerBridge.release();
     if (_textureId != null) {
       VideoSurfaceBridge.releaseSurface(_textureId!);
     }
-    MobileCoreBridge.instance.closeSession(_sessionHandle);
+    if (_sessionHandle != 0) {
+      MobileCoreBridge.instance.closeSession(_sessionHandle);
+    }
     super.dispose();
   }
 
+  String get _activeCodecLabel => switch (_surfaceMimeType) {
+        'video/hevc' => 'H.265',
+        'video/av01' => 'AV1',
+        'video/x-vnd.on2.vp9' => 'VP9',
+        'video/x-vnd.on2.vp8' => 'VP8',
+        _ => 'H.264',
+      };
+
+  void _requestKeyframeRefresh() {
+    if (_sessionHandle == 0) return;
+    HapticFeedback.lightImpact();
+    MobileCoreBridge.instance.refreshVideo(_sessionHandle);
+    _showTransientToast('已请求刷新关键帧');
+  }
+
   void _pollTelemetry() {
+    if (_sessionHandle == 0) return;
     final snap = MobileCoreBridge.instance.pollTelemetry(_sessionHandle);
     if (!mounted || snap == null) return;
 
@@ -657,6 +691,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
                           ),
                           const SizedBox(width: 8),
                           Text(
+                            '$_activeCodecLabel · '
                             '${t.rttMs.toStringAsFixed(0)} ms · '
                             '${t.fps.toStringAsFixed(0)} fps · '
                             '${t.bitrateMbps.toStringAsFixed(1)} Mbps',
@@ -664,6 +699,31 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
                               color: Color(0xFFF3F6FC),
                               fontSize: 11,
                               fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.only(left: 6),
+                            child: GestureDetector(
+                              onTap: _requestKeyframeRefresh,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 5,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF1D2240),
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(
+                                    color: const Color(0xFF6E6BFF)
+                                        .withValues(alpha: 0.4),
+                                  ),
+                                ),
+                                child: const Icon(
+                                  Icons.refresh_rounded,
+                                  size: 12,
+                                  color: Color(0xFFD5D4FF),
+                                ),
+                              ),
                             ),
                           ),
                           if (t.displayCount > 1) ...[

@@ -52,6 +52,7 @@ pub struct ConnectSpec {
     pub signal_server: String,
     pub scene: ScenePreset,
     pub direct_ip_only: bool,
+    pub preferred_codec: u8,
 }
 
 #[repr(C)]
@@ -236,7 +237,11 @@ impl ManagedSession {
         } else {
             cfg.signal_server = DEFAULT_SIGNAL_SERVER.to_string();
         }
-        cfg.preferred_codec = VideoCodec::H264;
+        cfg.preferred_codec = match spec.preferred_codec {
+            2 => VideoCodec::H265,
+            3 => VideoCodec::Av1,
+            _ => VideoCodec::H264,
+        };
         cfg.max_fps = match spec.scene {
             ScenePreset::GamingLowLatency => 120,
             _ => 60,
@@ -776,6 +781,7 @@ mod tests {
             signal_server: "192.168.1.10:21116".into(),
             scene: ScenePreset::Balanced,
             direct_ip_only: true,
+            preferred_codec: 1,
         });
         let snap = reg.telemetry(id).expect("active session");
         assert_eq!(snap.phase, SessionPhase::Connected as u8);
