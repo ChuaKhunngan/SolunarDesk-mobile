@@ -380,16 +380,61 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck> {
   Widget _buildPcKeyboard() {
     final isLandscape =
         MediaQuery.sizeOf(context).width > MediaQuery.sizeOf(context).height;
-    final rowHeight = isLandscape ? 34.0 : 40.0;
+    final rowHeight = isLandscape ? 31.0 : 38.0;
     final shifted = _shift != _ModLatch.off;
     final upper = shifted ^ _caps;
     final metaLabel = _isMacHost ? '⌘' : 'Win';
+    final isMac = _isMacHost;
+    final primaryMod = isMac ? 8 : 1;
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(5, 5, 5, 6),
+      padding: const EdgeInsets.fromLTRB(5, 4, 5, 6),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          // UU-style scrollable Function & Quick Macro Strip (F1-F12 + Nav + OS combos)
+          SizedBox(
+            height: 27,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              children: [
+                if (isMac) ...[
+                  _fnPill('⌘C', () => _tapKey(0x63, overrideMods: primaryMod)),
+                  _fnPill('⌘V', () => _tapKey(0x76, overrideMods: primaryMod)),
+                  _fnPill('⌘Z', () => _tapKey(0x7A, overrideMods: primaryMod)),
+                  _fnPill('⌘A', () => _tapKey(0x61, overrideMods: primaryMod)),
+                  _fnPill('⌘S', () => _tapKey(0x73, overrideMods: primaryMod)),
+                  _fnPill('⌘␣', () => _tapKey(0x20, overrideMods: 8)),
+                  _fnPill('⌘⇥', () => _tapKey(0x09, overrideMods: 8)),
+                  _fnPill('⌃↑', () => _tapKey(0x26, overrideMods: 1)),
+                  _fnPill('⌃␣', () => _tapKey(0x20, overrideMods: 1)),
+                  _fnPill('⇧⌘4', () => _tapKey(0x34, overrideMods: 8 | 4)),
+                  _fnPill('⌥⌘⎋', () => _tapKey(0x1B, overrideMods: 8 | 2)),
+                  _fnPill('⌘W', () => _tapKey(0x77, overrideMods: 8)),
+                  _fnPill('⌘Q', () => _tapKey(0x71, overrideMods: 8)),
+                ] else ...[
+                  _fnPill('Ctrl+C', () => _tapKey(0x63, overrideMods: 1)),
+                  _fnPill('Ctrl+V', () => _tapKey(0x76, overrideMods: 1)),
+                  _fnPill('Ctrl+Z', () => _tapKey(0x7A, overrideMods: 1)),
+                  _fnPill('Ctrl+A', () => _tapKey(0x61, overrideMods: 1)),
+                  _fnPill('Ctrl+S', () => _tapKey(0x73, overrideMods: 1)),
+                  _fnPill('Alt+Tab', () => _tapKey(0x09, overrideMods: 2)),
+                  _fnPill('Win+D', () => _tapKey(0x64, overrideMods: 8)),
+                  _fnPill('Alt+F4', () => _tapKey(0x73, overrideMods: 2)),
+                  _fnPill('CAD', () => _tapKey(0xF100, overrideMods: 0)),
+                ],
+                _fnPill('Home', () => _tapKey(0x24)),
+                _fnPill('End', () => _tapKey(0x23)),
+                _fnPill('PgUp', () => _tapKey(0x21)),
+                _fnPill('PgDn', () => _tapKey(0x22)),
+                _fnPill('Ins', () => _tapKey(0x2D)),
+                _fnPill('PrtSc', () => _tapKey(0x2C)),
+                for (var i = 0; i < 12; i++)
+                  _fnPill('F${i + 1}', () => _tapKey(0x70 + i)),
+              ],
+            ),
+          ),
+          const SizedBox(height: 4),
           // Row 1: Esc + Numbers (or F1-F12 in Fn mode) + Backspace
           SizedBox(
             height: rowHeight,
@@ -489,7 +534,7 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck> {
             ),
           ),
           const SizedBox(height: 4),
-          // Row 5: Fn + Ctrl + Meta + Alt + Space + Alt + Arrows
+          // Row 5: Fn + Ctrl + Meta + Alt + Space + Arrows
           SizedBox(
             height: rowHeight,
             child: Row(
@@ -519,6 +564,33 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _fnPill(String label, VoidCallback onTap) {
+    return Padding(
+      padding: const EdgeInsets.only(right: 5),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(6),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: const Color(0xFF171F33),
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(color: const Color(0xFF2B3752)),
+          ),
+          child: Text(
+            label,
+            style: const TextStyle(
+              color: Color(0xFFD5DCED),
+              fontSize: 10.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
       ),
     );
   }

@@ -276,7 +276,9 @@ impl ManagedSession {
                         guard.last_error.clear();
                     }
                     KernelEvent::VideoFrame(frame) => {
-                        guard.push_video_frame(frame);
+                        if frame.display == guard.current_display {
+                            guard.push_video_frame(frame);
+                        }
                     }
                     KernelEvent::AudioFormat {
                         sample_rate,
@@ -411,6 +413,7 @@ impl SessionRegistry {
         {
             let mut guard = session.state.lock().expect("session state poisoned");
             guard.current_display = display_idx;
+            guard.video_queue.clear();
         }
         if let Some(tx) = &session.cmd_tx {
             let _ = tx.send(KernelCommand::SwitchDisplay(display_idx));

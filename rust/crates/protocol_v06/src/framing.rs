@@ -42,22 +42,69 @@ pub struct KxTranscript<'a> {
     pub picked: u32,
 }
 
+pub struct SendCipher {
+    cipher: XSalsa20Poly1305,
+    seq: u64,
+}
+
+impl SendCipher {
+    #[inline]
+    fn make_nonce(seq: u64) -> Nonce {
+        let mut raw = [0u8; 24];
+        raw[..8].copy_from_slice(&seq.to_le_bytes());
+        *Nonce::from_slice(&raw)
+    }
+
+    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, FramingError> {
+        self.seq = self.seq.wrapping_add(1);
+        let nonce = Self::make_nonce(self.seq);
+        self.cipher
+            .encrypt(&nonce, plaintext)
+            .map_err(|_| FramingError::EncryptionFailed)
+    }
+}
+
+pub struct RecvCipher {
+    cipher: XSalsa20Poly1305,
+    seq: u64,
+}
+
+impl RecvCipher {
+    #[inline]
+    fn make_nonce(seq: u64) -> Nonce {
+        let mut raw = [0u8; 24];
+        raw[..8].copy_from_slice(&seq.to_le_bytes());
+        *Nonce::from_slice(&raw)
+    }
+
+    pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, FramingError> {
+        if ciphertext.len() <= 1 {
+            return Ok(ciphertext.to_vec());
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let nonce = Self::make_nonce(self.seq);
+        self.cipher
+            .decrypt(&nonce, ciphertext)
+            .map_err(|_| FramingError::DecryptionFailed)
+    }
+}
+
 pub struct StreamCipher {
-    send_cipher: XSalsa20Poly1305,
-    recv_cipher: XSalsa20Poly1305,
-    send_seq: u64,
-    recv_seq: u64,
+    send: SendCipher,
+    recv: RecvCipher,
 }
 
 impl StreamCipher {
     pub fn new_v0(key: [u8; 32]) -> Self {
-        let send_cipher = XSalsa20Poly1305::new((&key).into());
-        let recv_cipher = XSalsa20Poly1305::new((&key).into());
         Self {
-            send_cipher,
-            recv_cipher,
-            send_seq: 0,
-            recv_seq: 0,
+            send: SendCipher {
+                cipher: XSalsa20Poly1305::new((&key).into()),
+                seq: 0,
+            },
+            recv: RecvCipher {
+                cipher: XSalsa20Poly1305::new((&key).into()),
+                seq: 0,
+            },
         }
     }
 
@@ -99,37 +146,27 @@ impl StreamCipher {
             (resp_key, init_key)
         };
         Ok(Self {
-            send_cipher: XSalsa20Poly1305::new((&send_raw).into()),
-            recv_cipher: XSalsa20Poly1305::new((&recv_raw).into()),
-            send_seq: 0,
-            recv_seq: 0,
+            send: SendCipher {
+                cipher: XSalsa20Poly1305::new((&send_raw).into()),
+                seq: 0,
+            },
+            recv: RecvCipher {
+                cipher: XSalsa20Poly1305::new((&recv_raw).into()),
+                seq: 0,
+            },
         })
     }
 
-    #[inline]
-    fn make_nonce(seq: u64) -> Nonce {
-        let mut raw = [0u8; 24];
-        raw[..8].copy_from_slice(&seq.to_le_bytes());
-        *Nonce::from_slice(&raw)
-    }
-
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, FramingError> {
-        self.send_seq = self.send_seq.wrapping_add(1);
-        let nonce = Self::make_nonce(self.send_seq);
-        self.send_cipher
-            .encrypt(&nonce, plaintext)
-            .map_err(|_| FramingError::EncryptionFailed)
+        self.send.encrypt(plaintext)
     }
 
     pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, FramingError> {
-        if ciphertext.len() <= 1 {
-            return Ok(ciphertext.to_vec());
-        }
-        self.recv_seq = self.recv_seq.wrapping_add(1);
-        let nonce = Self::make_nonce(self.recv_seq);
-        self.recv_cipher
-            .decrypt(&nonce, ciphertext)
-            .map_err(|_| FramingError::DecryptionFailed)
+        self.recv.decrypt(ciphertext)
+    }
+
+    pub fn split(self) -> (SendCipher, RecvCipher) {
+        (self.send, self.recv)
     }
 }
 
@@ -151,6 +188,98 @@ pub fn encode_frame_header(len: usize, out: &mut Vec<u8>) -> Result<(), FramingE
         out.extend_from_slice(&v.to_le_bytes());
     }
     Ok(())
+}
+
+async fn write_framed<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    cipher: Option<&mut SendCipher>,
+    payload: &[u8],
+) -> Result<(), FramingError> {
+    let encrypted;
+    let body = if let Some(c) = cipher {
+        encrypted = c.encrypt(payload)?;
+        encrypted.as_slice()
+    } else {
+        payload
+    };
+
+    let mut packet = Vec::with_capacity(body.len() + 4);
+    encode_frame_header(body.len(), &mut packet)?;
+    packet.extend_from_slice(body);
+    writer.write_all(&packet).await?;
+    Ok(())
+}
+
+async fn read_framed<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    cipher: Option<&mut RecvCipher>,
+) -> Result<Vec<u8>, FramingError> {
+    let mut first = [0u8; 1];
+    match reader.read_exact(&mut first).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            return Err(FramingError::UnexpectedEof);
+        }
+        Err(e) => return Err(FramingError::Io(e)),
+    }
+    let header_len = ((first[0] & 0x03) as usize) + 1;
+    let mut header_bytes = [0u8; 4];
+    header_bytes[0] = first[0];
+    if header_len > 1 {
+        reader
+            .read_exact(&mut header_bytes[1..header_len])
+            .await
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    FramingError::UnexpectedEof
+                } else {
+                    FramingError::Io(e)
+                }
+            })?;
+    }
+    let frame_len = (u32::from_le_bytes(header_bytes) >> 2) as usize;
+    if frame_len > MAX_FRAME_LEN {
+        return Err(FramingError::FrameTooLarge(frame_len));
+    }
+
+    let mut buf = vec![0u8; frame_len];
+    if frame_len > 0 {
+        reader.read_exact(&mut buf).await.map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                FramingError::UnexpectedEof
+            } else {
+                FramingError::Io(e)
+            }
+        })?;
+    }
+
+    if let Some(c) = cipher {
+        c.decrypt(&buf)
+    } else {
+        Ok(buf)
+    }
+}
+
+pub struct ProtocolReader {
+    reader: tokio::net::tcp::OwnedReadHalf,
+    cipher: Option<RecvCipher>,
+}
+
+impl ProtocolReader {
+    pub async fn recv_frame(&mut self) -> Result<Vec<u8>, FramingError> {
+        read_framed(&mut self.reader, self.cipher.as_mut()).await
+    }
+}
+
+pub struct ProtocolWriter {
+    writer: tokio::net::tcp::OwnedWriteHalf,
+    cipher: Option<SendCipher>,
+}
+
+impl ProtocolWriter {
+    pub async fn send_frame(&mut self, payload: &[u8]) -> Result<(), FramingError> {
+        write_framed(&mut self.writer, self.cipher.as_mut(), payload).await
+    }
 }
 
 pub struct ProtocolTcpStream {
@@ -183,67 +312,35 @@ impl ProtocolTcpStream {
         self.cipher = Some(cipher);
     }
 
-    pub async fn send_frame(&mut self, payload: &[u8]) -> Result<(), FramingError> {
-        let encrypted;
-        let body = if let Some(cipher) = self.cipher.as_mut() {
-            encrypted = cipher.encrypt(payload)?;
-            encrypted.as_slice()
-        } else {
-            payload
+    pub fn into_split(self) -> (ProtocolReader, ProtocolWriter) {
+        let (read_half, write_half) = self.stream.into_split();
+        let (send_cipher, recv_cipher) = match self.cipher {
+            Some(c) => {
+                let (s, r) = c.split();
+                (Some(s), Some(r))
+            }
+            None => (None, None),
         };
+        (
+            ProtocolReader {
+                reader: read_half,
+                cipher: recv_cipher,
+            },
+            ProtocolWriter {
+                writer: write_half,
+                cipher: send_cipher,
+            },
+        )
+    }
 
-        let mut packet = Vec::with_capacity(body.len() + 4);
-        encode_frame_header(body.len(), &mut packet)?;
-        packet.extend_from_slice(body);
-        self.stream.write_all(&packet).await?;
-        Ok(())
+    pub async fn send_frame(&mut self, payload: &[u8]) -> Result<(), FramingError> {
+        let send_cipher = self.cipher.as_mut().map(|c| &mut c.send);
+        write_framed(&mut self.stream, send_cipher, payload).await
     }
 
     pub async fn recv_frame(&mut self) -> Result<Vec<u8>, FramingError> {
-        let mut first = [0u8; 1];
-        match self.stream.read_exact(&mut first).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                return Err(FramingError::UnexpectedEof);
-            }
-            Err(e) => return Err(FramingError::Io(e)),
-        }
-        let header_len = ((first[0] & 0x03) as usize) + 1;
-        let mut header_bytes = [0u8; 4];
-        header_bytes[0] = first[0];
-        if header_len > 1 {
-            self.stream
-                .read_exact(&mut header_bytes[1..header_len])
-                .await
-                .map_err(|e| {
-                    if e.kind() == io::ErrorKind::UnexpectedEof {
-                        FramingError::UnexpectedEof
-                    } else {
-                        FramingError::Io(e)
-                    }
-                })?;
-        }
-        let frame_len = (u32::from_le_bytes(header_bytes) >> 2) as usize;
-        if frame_len > MAX_FRAME_LEN {
-            return Err(FramingError::FrameTooLarge(frame_len));
-        }
-
-        let mut buf = vec![0u8; frame_len];
-        if frame_len > 0 {
-            self.stream.read_exact(&mut buf).await.map_err(|e| {
-                if e.kind() == io::ErrorKind::UnexpectedEof {
-                    FramingError::UnexpectedEof
-                } else {
-                    FramingError::Io(e)
-                }
-            })?;
-        }
-
-        if let Some(cipher) = self.cipher.as_mut() {
-            cipher.decrypt(&buf)
-        } else {
-            Ok(buf)
-        }
+        let recv_cipher = self.cipher.as_mut().map(|c| &mut c.recv);
+        read_framed(&mut self.stream, recv_cipher).await
     }
 
     pub async fn recv_frame_timeout(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, FramingError> {

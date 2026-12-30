@@ -208,93 +208,108 @@ async fn run_session_loop(
     let _ = evt_tx.send(KernelEvent::Connected(peer_info));
     let _ = evt_tx.send(KernelEvent::StateChanged(KernelState::Streaming));
 
-    let mut stream = established.stream;
+    let (mut reader, mut writer) = established.stream.into_split();
     let transport = established.transport;
+    let (echo_tx, mut echo_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
-    loop {
-        tokio::select! {
-            incoming = stream.recv_frame() => {
-                let raw = match incoming {
-                    Ok(bytes) => bytes,
-                    Err(crate::framing::FramingError::UnexpectedEof) => break,
-                    Err(e) => return Err(ClientError::Framing(e)),
-                };
-                if raw.is_empty() {
-                    continue;
+    // Full-duplex split: reader NEVER sits inside tokio::select! with commands,
+    // preventing mid-frame read_exact cancellation that would desync the
+    // length-prefixed XSalsa20-Poly1305 stream whenever input events are sent.
+    let writer_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                Some(raw_echo) = echo_rx.recv() => {
+                    writer.send_frame(&raw_echo).await?;
                 }
-                if let Some(msg) = decode_session_message(&raw, transport, secured) {
-                    match msg {
-                        SessionInbound::VideoFrames(frames) => {
-                            for frame in frames {
-                                if evt_tx.send(KernelEvent::VideoFrame(frame)).is_err() {
-                                    return Ok(());
-                                }
-                            }
+                cmd = cmd_rx.recv() => {
+                    let Some(cmd) = cmd else {
+                        break;
+                    };
+                    match cmd {
+                        KernelCommand::Mouse { mask, x, y, modifiers } => {
+                            let bytes = encode_mouse_event(mask, x, y, &modifiers);
+                            writer.send_frame(&bytes).await?;
                         }
-                        SessionInbound::AudioFormat { sample_rate, channels } => {
-                            let _ = evt_tx.send(KernelEvent::AudioFormat { sample_rate, channels });
+                        KernelCommand::Key { down, press, control_key, chr, unicode, seq, modifiers } => {
+                            let bytes = encode_key_event(
+                                down,
+                                press,
+                                control_key,
+                                chr,
+                                unicode,
+                                seq.as_deref(),
+                                &modifiers,
+                            );
+                            writer.send_frame(&bytes).await?;
                         }
-                        SessionInbound::AudioFrame(data) => {
-                            let _ = evt_tx.send(KernelEvent::AudioFrame(data));
+                        KernelCommand::Gamepad(payload) => {
+                            let bytes = encode_gamepad_payload(&payload);
+                            writer.send_frame(&bytes).await?;
                         }
-                        SessionInbound::TestDelay(td) => {
-                            if !td.from_client {
-                                let echo = encode_test_delay_message(&td);
-                                stream.send_frame(&echo).await?;
-                            }
-                            if td.last_delay > 0 {
-                                let _ = evt_tx.send(KernelEvent::DelayTelemetry { rtt_ms: td.last_delay });
-                            }
+                        KernelCommand::RefreshVideo(display) => {
+                            let bytes = encode_refresh_video(display);
+                            writer.send_frame(&bytes).await?;
                         }
-                        SessionInbound::CloseReason(reason) => {
-                            let _ = evt_tx.send(KernelEvent::CloseReason(reason));
+                        KernelCommand::SwitchDisplay(display) => {
+                            let bytes = encode_switch_display(display);
+                            writer.send_frame(&bytes).await?;
+                        }
+                        KernelCommand::Close => {
                             break;
                         }
-                        _ => {}
-                    }
-                }
-            }
-            cmd = cmd_rx.recv() => {
-                let Some(cmd) = cmd else {
-                    break;
-                };
-                match cmd {
-                    KernelCommand::Mouse { mask, x, y, modifiers } => {
-                        let bytes = encode_mouse_event(mask, x, y, &modifiers);
-                        stream.send_frame(&bytes).await?;
-                    }
-                    KernelCommand::Key { down, press, control_key, chr, unicode, seq, modifiers } => {
-                        let bytes = encode_key_event(
-                            down,
-                            press,
-                            control_key,
-                            chr,
-                            unicode,
-                            seq.as_deref(),
-                            &modifiers,
-                        );
-                        stream.send_frame(&bytes).await?;
-                    }
-                    KernelCommand::Gamepad(payload) => {
-                        let bytes = encode_gamepad_payload(&payload);
-                        stream.send_frame(&bytes).await?;
-                    }
-                    KernelCommand::RefreshVideo(display) => {
-                        let bytes = encode_refresh_video(display);
-                        stream.send_frame(&bytes).await?;
-                    }
-                    KernelCommand::SwitchDisplay(display) => {
-                        let bytes = encode_switch_display(display);
-                        stream.send_frame(&bytes).await?;
-                    }
-                    KernelCommand::Close => {
-                        break;
                     }
                 }
             }
         }
-    }
-    Ok(())
+        Ok::<(), ClientError>(())
+    });
+
+    let read_res: Result<(), ClientError> = loop {
+        let raw = match reader.recv_frame().await {
+            Ok(bytes) => bytes,
+            Err(crate::framing::FramingError::UnexpectedEof) => break Ok(()),
+            Err(e) => break Err(ClientError::Framing(e)),
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        if let Some(msg) = decode_session_message(&raw, transport, secured) {
+            match msg {
+                SessionInbound::VideoFrames(frames) => {
+                    for frame in frames {
+                        if evt_tx.send(KernelEvent::VideoFrame(frame)).is_err() {
+                            writer_task.abort();
+                            return Ok(());
+                        }
+                    }
+                }
+                SessionInbound::AudioFormat { sample_rate, channels } => {
+                    let _ = evt_tx.send(KernelEvent::AudioFormat { sample_rate, channels });
+                }
+                SessionInbound::AudioFrame(data) => {
+                    let _ = evt_tx.send(KernelEvent::AudioFrame(data));
+                }
+                SessionInbound::TestDelay(td) => {
+                    if !td.from_client {
+                        let echo = encode_test_delay_message(&td);
+                        let _ = echo_tx.send(echo);
+                    }
+                    if td.last_delay > 0 {
+                        let _ = evt_tx.send(KernelEvent::DelayTelemetry { rtt_ms: td.last_delay });
+                    }
+                }
+                SessionInbound::CloseReason(reason) => {
+                    let _ = evt_tx.send(KernelEvent::CloseReason(reason));
+                    break Ok(());
+                }
+                _ => {}
+            }
+        }
+    };
+
+    writer_task.abort();
+    read_res
 }
 
 async fn authenticate_session(

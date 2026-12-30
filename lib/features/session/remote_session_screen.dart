@@ -647,6 +647,62 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
               ),
             ),
 
+          if (isDisconnectedOrError && _receivedVideo)
+            Positioned(
+              top: 60,
+              left: 0,
+              right: 0,
+              child: SafeArea(
+                child: Center(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xEB2B141A),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: const Color(0xFF7D2E3A)),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.link_off_rounded,
+                          size: 16,
+                          color: Color(0xFFFF7B7B),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          _phaseText(s, t),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        FilledButton.tonal(
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                            minimumSize: Size.zero,
+                          ),
+                          onPressed: _reconnect,
+                          child: Text(
+                            s.t('reconnect'),
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+
           if (_editOverlay)
             Positioned(
               top: 14,
