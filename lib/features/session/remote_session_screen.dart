@@ -12,7 +12,7 @@ import '../../core/l10n/app_strings.dart';
 import '../../core/models/viewer_models.dart';
 import '../../core/theme/solunar_brand_mark.dart';
 import 'widgets/floating_session_dock.dart';
-import 'widgets/modifier_key_bar.dart';
+import 'widgets/remote_keyboard_deck.dart';
 import 'widgets/touch_control_surface.dart';
 import 'widgets/virtual_gamepad_overlay.dart';
 
@@ -43,12 +43,12 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   ControlOverlayPreset _overlayPreset = ControlOverlayPreset.off;
   bool _editOverlay = false;
   int _overlayResetVersion = 0;
-  bool _showModifierBar = false;
-  bool _showSoftKeyboard = false;
+  KeyboardDeckMode? _keyboardMode;
   bool _muted = false;
   bool _isLandscape = true;
   bool _fillScreen = false;
   bool _peerMetaSynced = false;
+  String _remotePlatform = '';
 
   int? _textureId;
   String _surfaceMimeType = 'video/avc';
@@ -60,8 +60,6 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
 
   Offset _cursorNorm = const Offset(0.5, 0.5);
   final ValueNotifier<double> _zoomNotifier = ValueNotifier<double>(1.0);
-  final TextEditingController _imeController = TextEditingController();
-  final FocusNode _imeFocusNode = FocusNode();
 
   SessionTelemetry? _telemetry;
   Timer? _telemetryTimer;
@@ -213,8 +211,6 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   void dispose() {
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
-    _imeController.dispose();
-    _imeFocusNode.dispose();
     _zoomNotifier.dispose();
     _mediaPumpTimer?.cancel();
     _telemetryTimer?.cancel();
@@ -234,6 +230,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
       final meta = MobileCoreBridge.instance.readPeerMeta(_sessionHandle);
       if (meta != null) {
         _peerMetaSynced = true;
+        _remotePlatform = meta.$2;
         ref.read(hostListProvider.notifier).updatePeerMeta(
               widget.target,
               hostname: meta.$1,
@@ -279,47 +276,10 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
     AudioPlayerBridge.setMuted(next);
   }
 
-  void _toggleSoftKeyboard() {
-    final next = !_showSoftKeyboard;
+  void _togglePcKeyboard() {
     setState(() {
-      _showSoftKeyboard = next;
-      if (next) _showModifierBar = false;
+      _keyboardMode = _keyboardMode == null ? KeyboardDeckMode.pc : null;
     });
-    if (next) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _imeFocusNode.requestFocus();
-      });
-    } else {
-      _imeFocusNode.unfocus();
-    }
-  }
-
-  void _submitImeText() {
-    final text = _imeController.text;
-    if (text.isEmpty) return;
-    MobileCoreBridge.instance.sendText(_sessionHandle, text);
-    _imeController.clear();
-  }
-
-  Future<void> _pasteClipboardToRemote() async {
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    final text = data?.text ?? '';
-    if (text.isEmpty) return;
-    HapticFeedback.lightImpact();
-    MobileCoreBridge.instance.sendText(_sessionHandle, text);
-  }
-
-  void _tapKeyCode(int keyCode) {
-    MobileCoreBridge.instance.sendKey(
-      _sessionHandle,
-      keyCode: keyCode,
-      pressed: true,
-    );
-    MobileCoreBridge.instance.sendKey(
-      _sessionHandle,
-      keyCode: keyCode,
-      pressed: false,
-    );
   }
 
   String _phaseText(AppStrings s, SessionTelemetry? t) {
@@ -355,7 +315,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
             zoomNotifier: _zoomNotifier,
             showCursor: _receivedVideo,
             onCursorChanged: (next) => setState(() => _cursorNorm = next),
-            onThreeFingerTap: _toggleSoftKeyboard,
+            onThreeFingerTap: _togglePcKeyboard,
             onPointerAction: ({
               required double normX,
               required double normY,
@@ -696,11 +656,11 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
             touchMode: _touchMode,
             overlayPreset: _overlayPreset,
             editOverlay: _editOverlay,
-            showModifierBar: _showModifierBar,
-            showSoftKeyboard: _showSoftKeyboard,
+            keyboardMode: _keyboardMode,
             showHud: _showHud,
             muted: _muted,
             isLandscape: _isLandscape,
+            fillScreen: _fillScreen,
             onSceneChanged: _changeScene,
             onTouchModeChanged: (m) => setState(() => _touchMode = m),
             onOverlayPresetChanged: (p) => setState(() {
@@ -717,157 +677,43 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
                 setState(() => _editOverlay = !_editOverlay);
               }
             },
-            onToggleModifierBar: () => setState(() {
-              _showModifierBar = !_showModifierBar;
-              if (_showModifierBar) {
-                _showSoftKeyboard = false;
-                _imeFocusNode.unfocus();
-              }
-            }),
-            onToggleSoftKeyboard: _toggleSoftKeyboard,
+            onSelectKeyboardMode: (mode) =>
+                setState(() => _keyboardMode = mode),
             onToggleHud: () => setState(() => _showHud = !_showHud),
             onToggleMute: _toggleMute,
             onToggleOrientation: () =>
                 setState(() => _applyOrientation(landscape: !_isLandscape)),
+            onToggleFillScreen: () {
+              _zoomNotifier.value = 1.0;
+              setState(() => _fillScreen = !_fillScreen);
+            },
             onDisconnect: () => Navigator.of(context).pop(),
           ),
 
-          if (_showModifierBar)
+          if (_keyboardMode != null)
             Positioned(
-              left: 12,
-              right: 12,
-              bottom: 12,
-              child: SafeArea(
-                top: false,
-                child: ModifierKeyBar(
-                  onKeyTap: (code, mods) {
-                    MobileCoreBridge.instance.sendKey(
-                      _sessionHandle,
-                      keyCode: code,
-                      pressed: true,
-                      modifiers: mods,
-                    );
-                    MobileCoreBridge.instance.sendKey(
-                      _sessionHandle,
-                      keyCode: code,
-                      pressed: false,
-                      modifiers: mods,
-                    );
-                  },
-                  onModifierChanged: (code, active) {
-                    MobileCoreBridge.instance.sendKey(
-                      _sessionHandle,
-                      keyCode: code,
-                      pressed: active,
-                    );
-                  },
-                ),
-              ),
-            ),
-
-          if (_showSoftKeyboard)
-            Positioned(
-              left: 12,
-              right: 12,
-              bottom: 12,
-              child: SafeArea(
-                top: false,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(14),
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xE6111622),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: const Color(0xFF26314A)),
-                      ),
-                      child: Row(
-                        children: [
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            icon: const Icon(
-                              Icons.content_paste_rounded,
-                              size: 18,
-                              color: Color(0xFF8582FF),
-                            ),
-                            tooltip: s.t('paste'),
-                            onPressed: _pasteClipboardToRemote,
-                          ),
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            icon: const Icon(
-                              Icons.backspace_outlined,
-                              size: 18,
-                              color: Color(0xFF8E9AB5),
-                            ),
-                            onPressed: () => _tapKeyCode(0x08),
-                          ),
-                          Expanded(
-                            child: TextField(
-                              controller: _imeController,
-                              focusNode: _imeFocusNode,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 14,
-                              ),
-                              textInputAction: TextInputAction.send,
-                              onSubmitted: (_) => _submitImeText(),
-                              decoration: InputDecoration(
-                                isDense: true,
-                                filled: false,
-                                border: InputBorder.none,
-                                enabledBorder: InputBorder.none,
-                                focusedBorder: InputBorder.none,
-                                hintText: s.t('type_hint'),
-                                hintStyle: const TextStyle(
-                                  color: Color(0xFF596580),
-                                  fontSize: 13,
-                                ),
-                              ),
-                            ),
-                          ),
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            icon: const Icon(
-                              Icons.keyboard_return_rounded,
-                              size: 18,
-                              color: Color(0xFF8E9AB5),
-                            ),
-                            onPressed: () => _tapKeyCode(0x0D),
-                          ),
-                          FilledButton(
-                            style: FilledButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 6,
-                              ),
-                              minimumSize: const Size(0, 32),
-                            ),
-                            onPressed: _submitImeText,
-                            child: Text(
-                              s.t('send'),
-                              style: const TextStyle(fontSize: 12),
-                            ),
-                          ),
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            icon: const Icon(
-                              Icons.close_rounded,
-                              size: 18,
-                              color: Color(0xFF8E9AB5),
-                            ),
-                            onPressed: _toggleSoftKeyboard,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: RemoteKeyboardDeck(
+                mode: _keyboardMode!,
+                remotePlatform: _remotePlatform,
+                onModeChanged: (mode) => setState(() => _keyboardMode = mode),
+                onKeyEvent: ({
+                  required int keyCode,
+                  required bool pressed,
+                  int modifiers = 0,
+                }) {
+                  MobileCoreBridge.instance.sendKey(
+                    _sessionHandle,
+                    keyCode: keyCode,
+                    pressed: pressed,
+                    modifiers: modifiers,
+                  );
+                },
+                onSendText: (text) =>
+                    MobileCoreBridge.instance.sendText(_sessionHandle, text),
+                onClose: () => setState(() => _keyboardMode = null),
               ),
             ),
         ],

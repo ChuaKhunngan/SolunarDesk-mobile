@@ -514,9 +514,19 @@ impl SessionRegistry {
             if (input.modifiers & 0x08) != 0 {
                 mods.push(23); // ControlKey::Meta
             }
+            let shift_down = (input.modifiers & 0x04) != 0;
             let (control_key, chr) = match vk_to_control_key(input.key_code) {
                 Some(ck) => (Some(ck), None),
-                None => (None, Some(input.key_code)),
+                None => {
+                    let normalized = if !shift_down
+                        && (0x41..=0x5A).contains(&input.key_code)
+                    {
+                        input.key_code + 32
+                    } else {
+                        input.key_code
+                    };
+                    (None, Some(normalized))
+                }
             };
             let _ = tx.send(KernelCommand::Key {
                 down: input.pressed,
@@ -637,6 +647,7 @@ fn vk_to_control_key(vk: u32) -> Option<u32> {
         0x26 => 32, // UpArrow
         0x27 => 28, // RightArrow
         0x28 => 6,  // DownArrow
+        0x2C => 57, // PrintScreen / Snapshot
         0x2D => 58, // Insert
         0x2E => 5,  // Delete
         0x5B | 0x5C => 23, // Meta (Win/Cmd)
@@ -652,6 +663,8 @@ fn vk_to_control_key(vk: u32) -> Option<u32> {
         0x79 => 10, // F10
         0x7A => 11, // F11
         0x7B => 12, // F12
+        0xF100 => 100, // Ctrl+Alt+Del
+        0xF101 => 101, // LockScreen
         _ => return None,
     };
     Some(ck)

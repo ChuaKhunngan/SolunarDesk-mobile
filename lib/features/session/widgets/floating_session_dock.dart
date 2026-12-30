@@ -1,11 +1,15 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../../core/l10n/app_strings.dart';
 import '../../../core/models/viewer_models.dart';
+import 'remote_keyboard_deck.dart';
 
-/// Draggable frosted-glass orb & floating session control panel.
+/// UU-Remote-inspired edge-snapping floating orb with auto-idle dimming
+/// and a clear labeled Quick Control Sheet.
 class FloatingSessionDock extends StatefulWidget {
   const FloatingSessionDock({
     super.key,
@@ -13,20 +17,20 @@ class FloatingSessionDock extends StatefulWidget {
     required this.touchMode,
     required this.overlayPreset,
     required this.editOverlay,
-    required this.showModifierBar,
-    required this.showSoftKeyboard,
+    required this.keyboardMode,
     required this.showHud,
     required this.muted,
     required this.isLandscape,
+    required this.fillScreen,
     required this.onSceneChanged,
     required this.onTouchModeChanged,
     required this.onOverlayPresetChanged,
     required this.onToggleEditOverlay,
-    required this.onToggleModifierBar,
-    required this.onToggleSoftKeyboard,
+    required this.onSelectKeyboardMode,
     required this.onToggleHud,
     required this.onToggleMute,
     required this.onToggleOrientation,
+    required this.onToggleFillScreen,
     required this.onDisconnect,
   });
 
@@ -34,21 +38,21 @@ class FloatingSessionDock extends StatefulWidget {
   final TouchInputMode touchMode;
   final ControlOverlayPreset overlayPreset;
   final bool editOverlay;
-  final bool showModifierBar;
-  final bool showSoftKeyboard;
+  final KeyboardDeckMode? keyboardMode;
   final bool showHud;
   final bool muted;
   final bool isLandscape;
+  final bool fillScreen;
 
   final ValueChanged<ScenePolicy> onSceneChanged;
   final ValueChanged<TouchInputMode> onTouchModeChanged;
   final ValueChanged<ControlOverlayPreset> onOverlayPresetChanged;
   final VoidCallback onToggleEditOverlay;
-  final VoidCallback onToggleModifierBar;
-  final VoidCallback onToggleSoftKeyboard;
+  final ValueChanged<KeyboardDeckMode?> onSelectKeyboardMode;
   final VoidCallback onToggleHud;
   final VoidCallback onToggleMute;
   final VoidCallback onToggleOrientation;
+  final VoidCallback onToggleFillScreen;
   final VoidCallback onDisconnect;
 
   @override
@@ -57,176 +61,451 @@ class FloatingSessionDock extends StatefulWidget {
 
 class _FloatingSessionDockState extends State<FloatingSessionDock> {
   bool _expanded = false;
-  Offset _orbOffset = const Offset(14, 14);
+  bool _snappedRight = true;
+  double _topOffset = 56;
+  double? _dragLeft;
+  bool _idle = false;
+  Timer? _idleTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _armIdleTimer();
+  }
+
+  @override
+  void dispose() {
+    _idleTimer?.cancel();
+    super.dispose();
+  }
+
+  void _armIdleTimer() {
+    _idleTimer?.cancel();
+    if (_idle) setState(() => _idle = false);
+    if (_expanded) return;
+    _idleTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted && !_expanded) {
+        setState(() => _idle = true);
+      }
+    });
+  }
+
+  void _toggleExpanded() {
+    HapticFeedback.selectionClick();
+    setState(() {
+      _expanded = !_expanded;
+      _idle = false;
+    });
+    if (!_expanded) _armIdleTimer();
+  }
+
+  void _openKb(KeyboardDeckMode target) {
+    HapticFeedback.selectionClick();
+    final next = widget.keyboardMode == target ? null : target;
+    setState(() => _expanded = false);
+    widget.onSelectKeyboardMode(next);
+    _armIdleTimer();
+  }
 
   @override
   Widget build(BuildContext context) {
     final s = AppStringsScope.of(context);
     final screen = MediaQuery.sizeOf(context);
+    const orbSize = 44.0;
+    const edgeMargin = 10.0;
+    final clampedTop =
+        _topOffset.clamp(12.0, (screen.height - orbSize - 24).clamp(12.0, 999.0)).toDouble();
 
-    return Positioned(
-      right: _orbOffset.dx.clamp(8.0, (screen.width - 56).clamp(8.0, 999.0)),
-      top: _orbOffset.dy.clamp(8.0, (screen.height - 64).clamp(8.0, 999.0)),
-      child: SafeArea(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            GestureDetector(
-              onPanUpdate: (d) {
-                setState(() {
-                  _orbOffset = Offset(
-                    (_orbOffset.dx - d.delta.dx)
-                        .clamp(8.0, (screen.width - 56).clamp(8.0, 999.0)),
-                    (_orbOffset.dy + d.delta.dy)
-                        .clamp(8.0, (screen.height - 64).clamp(8.0, 999.0)),
-                  );
-                });
-              },
-              onTap: () => setState(() => _expanded = !_expanded),
-              child: ClipOval(
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-                  child: Container(
-                    width: 44,
-                    height: 44,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: const Color(0xCC111622),
-                      border: Border.all(
-                        color: const Color(0xFF6E6BFF),
-                        width: 1.5,
-                      ),
-                      boxShadow: [
-                        BoxShadow(
-                          color: const Color(0xFF6E6BFF).withValues(alpha: 0.35),
-                          blurRadius: 12,
+    final leftPos = _dragLeft ??
+        (_snappedRight ? screen.width - orbSize - edgeMargin : edgeMargin);
+
+    return Stack(
+      children: [
+        if (_expanded)
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _toggleExpanded,
+              child: Container(color: Colors.black.withValues(alpha: 0.25)),
+            ),
+          ),
+
+        // Edge-snapping floating orb
+        AnimatedPositioned(
+          duration:
+              _dragLeft != null ? Duration.zero : const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          left: leftPos
+              .clamp(
+                  edgeMargin, (screen.width - orbSize - edgeMargin).clamp(edgeMargin, 999.0))
+              .toDouble(),
+          top: clampedTop,
+          child: SafeArea(
+            child: AnimatedOpacity(
+              duration: const Duration(milliseconds: 280),
+              opacity: (_idle && !_expanded) ? 0.52 : 1.0,
+              child: GestureDetector(
+                onPanStart: (_) {
+                  _idleTimer?.cancel();
+                  setState(() {
+                    _idle = false;
+                    _dragLeft = leftPos;
+                  });
+                },
+                onPanUpdate: (d) {
+                  setState(() {
+                    _dragLeft = ((_dragLeft ?? leftPos) + d.delta.dx)
+                        .clamp(edgeMargin, screen.width - orbSize - edgeMargin);
+                    _topOffset = (_topOffset + d.delta.dy)
+                        .clamp(12.0, screen.height - orbSize - 24);
+                  });
+                },
+                onPanEnd: (_) {
+                  final currentX = _dragLeft ?? leftPos;
+                  setState(() {
+                    _snappedRight = (currentX + orbSize * 0.5) >= screen.width * 0.5;
+                    _dragLeft = null;
+                  });
+                  _armIdleTimer();
+                },
+                onTap: _toggleExpanded,
+                child: ClipOval(
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                    child: Container(
+                      width: orbSize,
+                      height: orbSize,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: const Color(0xD8111622),
+                        border: Border.all(
+                          color: _expanded
+                              ? const Color(0xFF9B98FF)
+                              : const Color(0xFF6E6BFF),
+                          width: 1.5,
                         ),
-                      ],
-                    ),
-                    child: Icon(
-                      _expanded ? Icons.close_rounded : Icons.tune_rounded,
-                      color: Colors.white,
-                      size: 20,
+                        boxShadow: [
+                          BoxShadow(
+                            color: const Color(0xFF6E6BFF).withValues(alpha: 0.35),
+                            blurRadius: 12,
+                          ),
+                        ],
+                      ),
+                      child: Icon(
+                        _expanded ? Icons.close_rounded : Icons.tune_rounded,
+                        color: Colors.white,
+                        size: 20,
+                      ),
                     ),
                   ),
                 ),
               ),
             ),
-            if (_expanded) ...[
-              const SizedBox(height: 8),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(18),
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-                  child: Container(
-                    width: 300,
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: const Color(0xE0111622),
-                      borderRadius: BorderRadius.circular(18),
-                      border: Border.all(color: const Color(0xFF26314A)),
-                      boxShadow: const [
-                        BoxShadow(color: Colors.black54, blurRadius: 20),
-                      ],
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        _sectionLabel(s.t('default_scene')),
-                        const SizedBox(height: 6),
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
+          ),
+        ),
+
+        // Expanded UU-style Quick Control Sheet
+        if (_expanded)
+          Positioned(
+            right: _snappedRight ? 12 : null,
+            left: _snappedRight ? null : 12,
+            top: 12,
+            bottom: 12,
+            child: SafeArea(
+              child: Align(
+                alignment:
+                    _snappedRight ? Alignment.centerRight : Alignment.centerLeft,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(20),
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                    child: Container(
+                      width: 316,
+                      constraints: BoxConstraints(
+                        maxHeight: screen.height - 32,
+                      ),
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: const Color(0xEB101522),
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(color: const Color(0xFF283450)),
+                        boxShadow: const [
+                          BoxShadow(color: Colors.black54, blurRadius: 24),
+                        ],
+                      ),
+                      child: SingleChildScrollView(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            for (final p in ScenePolicy.values)
-                              _choiceChip(
-                                s.t(p.l10nKey),
-                                selected: widget.scene == p,
-                                onTap: () => widget.onSceneChanged(p),
+                            // Header
+                            Row(
+                              children: [
+                                Text(
+                                  s.t('quick_actions'),
+                                  style: const TextStyle(
+                                    color: Color(0xFFF3F6FC),
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const Spacer(),
+                                InkWell(
+                                  borderRadius: BorderRadius.circular(8),
+                                  onTap: _toggleExpanded,
+                                  child: const Padding(
+                                    padding: EdgeInsets.all(4),
+                                    child: Icon(
+                                      Icons.close_rounded,
+                                      size: 18,
+                                      color: Color(0xFF8E9AB5),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+
+                            // 4x2 Labeled Quick Action Grid (UU style)
+                            GridView.count(
+                              crossAxisCount: 4,
+                              shrinkWrap: true,
+                              physics: const NeverScrollableScrollPhysics(),
+                              mainAxisSpacing: 8,
+                              crossAxisSpacing: 8,
+                              childAspectRatio: 0.96,
+                              children: [
+                                _actionTile(
+                                  icon: Icons.keyboard_outlined,
+                                  label: s.t('kb_pc'),
+                                  active:
+                                      widget.keyboardMode == KeyboardDeckMode.pc,
+                                  onTap: () => _openKb(KeyboardDeckMode.pc),
+                                ),
+                                _actionTile(
+                                  icon: Icons.translate_rounded,
+                                  label: s.t('kb_ime'),
+                                  active:
+                                      widget.keyboardMode == KeyboardDeckMode.ime,
+                                  onTap: () => _openKb(KeyboardDeckMode.ime),
+                                ),
+                                _actionTile(
+                                  icon: Icons.bolt_rounded,
+                                  label: s.t('kb_shortcuts'),
+                                  active: widget.keyboardMode ==
+                                      KeyboardDeckMode.shortcuts,
+                                  onTap: () =>
+                                      _openKb(KeyboardDeckMode.shortcuts),
+                                ),
+                                _actionTile(
+                                  icon: Icons.sports_esports_outlined,
+                                  label: s.t('gamepad_label'),
+                                  active: widget.overlayPreset !=
+                                      ControlOverlayPreset.off,
+                                  onTap: () {
+                                    HapticFeedback.selectionClick();
+                                    final next = widget.overlayPreset ==
+                                            ControlOverlayPreset.off
+                                        ? ControlOverlayPreset.fps
+                                        : ControlOverlayPreset.off;
+                                    widget.onOverlayPresetChanged(next);
+                                  },
+                                ),
+                                _actionTile(
+                                  icon: widget.fillScreen
+                                      ? Icons.fit_screen_rounded
+                                      : Icons.fullscreen_rounded,
+                                  label: widget.fillScreen
+                                      ? s.t('fill_screen')
+                                      : s.t('fit_screen'),
+                                  active: !widget.fillScreen,
+                                  onTap: () {
+                                    HapticFeedback.selectionClick();
+                                    widget.onToggleFillScreen();
+                                  },
+                                ),
+                                _actionTile(
+                                  icon: Icons.screen_rotation_rounded,
+                                  label: s.t('rotate'),
+                                  active: widget.isLandscape,
+                                  onTap: () {
+                                    HapticFeedback.selectionClick();
+                                    widget.onToggleOrientation();
+                                  },
+                                ),
+                                _actionTile(
+                                  icon: widget.muted
+                                      ? Icons.volume_off_outlined
+                                      : Icons.volume_up_outlined,
+                                  label: s.t('audio'),
+                                  active: !widget.muted,
+                                  onTap: () {
+                                    HapticFeedback.selectionClick();
+                                    widget.onToggleMute();
+                                  },
+                                ),
+                                _actionTile(
+                                  icon: Icons.monitor_heart_outlined,
+                                  label: s.t('hud'),
+                                  active: widget.showHud,
+                                  onTap: () {
+                                    HapticFeedback.selectionClick();
+                                    widget.onToggleHud();
+                                  },
+                                ),
+                              ],
+                            ),
+
+                            const SizedBox(height: 12),
+                            _sectionLabel(s.t('default_touch')),
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                for (final m in TouchInputMode.values)
+                                  _choiceChip(
+                                    s.t(m.l10nKey),
+                                    selected: widget.touchMode == m,
+                                    onTap: () => widget.onTouchModeChanged(m),
+                                  ),
+                              ],
+                            ),
+
+                            const SizedBox(height: 10),
+                            _sectionLabel(s.t('default_scene')),
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                for (final p in ScenePolicy.values)
+                                  _choiceChip(
+                                    s.t(p.l10nKey),
+                                    selected: widget.scene == p,
+                                    onTap: () => widget.onSceneChanged(p),
+                                  ),
+                              ],
+                            ),
+
+                            const SizedBox(height: 10),
+                            Row(
+                              children: [
+                                _sectionLabel(s.t('gamepad_label')),
+                                const Spacer(),
+                                GestureDetector(
+                                  onTap: () {
+                                    setState(() => _expanded = false);
+                                    widget.onToggleEditOverlay();
+                                  },
+                                  child: Text(
+                                    s.t('edit_layout'),
+                                    style: const TextStyle(
+                                      color: Color(0xFF8B88FF),
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                for (final o in ControlOverlayPreset.values)
+                                  _choiceChip(
+                                    s.t(o.l10nKey),
+                                    selected: widget.overlayPreset == o,
+                                    onTap: () =>
+                                        widget.onOverlayPresetChanged(o),
+                                  ),
+                              ],
+                            ),
+
+                            const SizedBox(height: 12),
+                            SizedBox(
+                              width: double.infinity,
+                              child: OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  backgroundColor: const Color(0xFF2B141A),
+                                  foregroundColor: const Color(0xFFFF7B7B),
+                                  side: const BorderSide(
+                                    color: Color(0xFF6B2832),
+                                  ),
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 9),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(11),
+                                  ),
+                                ),
+                                onPressed: widget.onDisconnect,
+                                icon: const Icon(
+                                  Icons.call_end_rounded,
+                                  size: 16,
+                                ),
+                                label: Text(
+                                  s.t('disconnect'),
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
                               ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        _sectionLabel(s.t('default_touch')),
-                        const SizedBox(height: 6),
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          children: [
-                            for (final m in TouchInputMode.values)
-                              _choiceChip(
-                                s.t(m.l10nKey),
-                                selected: widget.touchMode == m,
-                                onTap: () => widget.onTouchModeChanged(m),
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          children: [
-                            for (final o in ControlOverlayPreset.values)
-                              _choiceChip(
-                                s.t(o.l10nKey),
-                                selected: widget.overlayPreset == o,
-                                onTap: () => widget.onOverlayPresetChanged(o),
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            _iconAction(
-                              Icons.keyboard_alt_outlined,
-                              active: widget.showSoftKeyboard,
-                              onTap: () {
-                                setState(() => _expanded = false);
-                                widget.onToggleSoftKeyboard();
-                              },
-                            ),
-                            _iconAction(
-                              Icons.keyboard_command_key_rounded,
-                              active: widget.showModifierBar,
-                              onTap: widget.onToggleModifierBar,
-                            ),
-                            _iconAction(
-                              Icons.screen_rotation_rounded,
-                              active: widget.isLandscape,
-                              onTap: widget.onToggleOrientation,
-                            ),
-                            _iconAction(
-                              Icons.open_with_rounded,
-                              active: widget.editOverlay,
-                              onTap: widget.onToggleEditOverlay,
-                            ),
-                            _iconAction(
-                              Icons.monitor_heart_outlined,
-                              active: widget.showHud,
-                              onTap: widget.onToggleHud,
-                            ),
-                            _iconAction(
-                              widget.muted
-                                  ? Icons.volume_off_outlined
-                                  : Icons.volume_up_outlined,
-                              active: !widget.muted,
-                              onTap: widget.onToggleMute,
-                            ),
-                            _iconAction(
-                              Icons.call_end_rounded,
-                              danger: true,
-                              onTap: widget.onDisconnect,
                             ),
                           ],
                         ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _actionTile({
+    required IconData icon,
+    required String label,
+    required bool active,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+        decoration: BoxDecoration(
+          color: active ? const Color(0xFF1F2747) : const Color(0xFF171E2E),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: active
+                ? const Color(0xFF6E6BFF).withValues(alpha: 0.65)
+                : const Color(0xFF26314A),
+          ),
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              icon,
+              size: 18,
+              color: active ? const Color(0xFF9E9BFF) : const Color(0xFFC8D2E8),
+            ),
+            const SizedBox(height: 5),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: active ? Colors.white : const Color(0xFFA8B4CE),
+                fontSize: 10,
+                fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+              ),
+            ),
           ],
         ),
       ),
@@ -251,7 +530,10 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
   }) {
     return InkWell(
       borderRadius: BorderRadius.circular(8),
-      onTap: onTap,
+      onTap: () {
+        HapticFeedback.selectionClick();
+        onTap();
+      },
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
         decoration: BoxDecoration(
@@ -269,45 +551,6 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
             fontWeight: FontWeight.w600,
           ),
         ),
-      ),
-    );
-  }
-
-  Widget _iconAction(
-    IconData icon, {
-    bool active = false,
-    bool danger = false,
-    required VoidCallback onTap,
-  }) {
-    final bg = danger
-        ? const Color(0xFF3A1A20)
-        : active
-            ? const Color(0xFF1D2240)
-            : const Color(0xFF171E2E);
-    final fg = danger
-        ? const Color(0xFFFF7575)
-        : active
-            ? const Color(0xFF8582FF)
-            : Colors.white70;
-
-    return InkWell(
-      borderRadius: BorderRadius.circular(10),
-      onTap: onTap,
-      child: Container(
-        width: 34,
-        height: 34,
-        decoration: BoxDecoration(
-          color: bg,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(
-            color: danger
-                ? const Color(0xFF6B2832)
-                : active
-                    ? const Color(0xFF6E6BFF).withValues(alpha: 0.45)
-                    : const Color(0xFF26314A),
-          ),
-        ),
-        child: Icon(icon, color: fg, size: 16),
       ),
     );
   }
