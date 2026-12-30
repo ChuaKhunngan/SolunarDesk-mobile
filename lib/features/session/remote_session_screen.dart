@@ -55,6 +55,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   int _surfaceHeight = 1080;
   bool _receivedVideo = false;
   bool _surfaceBusy = false;
+  bool _pumping = false;
 
   Offset _cursorNorm = const Offset(0.5, 0.5);
   final ValueNotifier<double> _zoomNotifier = ValueNotifier<double>(1.0);
@@ -161,45 +162,49 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   }
 
   Future<void> _pumpMediaFrames() async {
-    if (_surfaceBusy || !mounted) return;
-    final bridge = MobileCoreBridge.instance;
+    if (_pumping || _surfaceBusy || !mounted) return;
+    _pumping = true;
+    try {
+      final bridge = MobileCoreBridge.instance;
 
-    for (var i = 0; i < 4; i++) {
-      final pkt = bridge.pollVideoFrame(_sessionHandle);
-      if (pkt == null) break;
+      for (var i = 0; i < 4; i++) {
+        final pkt = bridge.pollVideoFrame(_sessionHandle);
+        if (pkt == null) break;
 
-      if (!_receivedVideo && mounted) {
-        setState(() => _receivedVideo = true);
+        if (pkt.mimeType != _surfaceMimeType) {
+          await _initVideoSurface(
+            mimeType: pkt.mimeType,
+            width: _surfaceWidth,
+            height: _surfaceHeight,
+          );
+        }
+        final tid = _textureId;
+        if (tid != null) {
+          await VideoSurfaceBridge.submitFrame(
+            textureId: tid,
+            data: pkt.bytes,
+            ptsUs: pkt.ptsUs,
+            isKey: pkt.keyframe,
+          );
+          if (!_receivedVideo && mounted) {
+            setState(() => _receivedVideo = true);
+          }
+        }
       }
 
-      if (pkt.mimeType != _surfaceMimeType) {
-        await _initVideoSurface(
-          mimeType: pkt.mimeType,
-          width: _surfaceWidth,
-          height: _surfaceHeight,
-        );
+      for (var i = 0; i < 4; i++) {
+        final audio = bridge.pollAudioFrame(_sessionHandle);
+        if (audio == null) break;
+        if (!_muted) {
+          AudioPlayerBridge.submitPacket(
+            data: audio.bytes,
+            sampleRate: audio.sampleRate,
+            channels: audio.channels,
+          );
+        }
       }
-      final tid = _textureId;
-      if (tid != null) {
-        await VideoSurfaceBridge.submitFrame(
-          textureId: tid,
-          data: pkt.bytes,
-          ptsUs: pkt.ptsUs,
-          isKey: pkt.keyframe,
-        );
-      }
-    }
-
-    for (var i = 0; i < 4; i++) {
-      final audio = bridge.pollAudioFrame(_sessionHandle);
-      if (audio == null) break;
-      if (!_muted) {
-        AudioPlayerBridge.submitPacket(
-          data: audio.bytes,
-          sampleRate: audio.sampleRate,
-          channels: audio.channels,
-        );
-      }
+    } finally {
+      _pumping = false;
     }
   }
 
@@ -347,6 +352,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
             cursorNorm: _cursorNorm,
             contentAspectRatio: contentAr,
             zoomNotifier: _zoomNotifier,
+            showCursor: _receivedVideo,
             onCursorChanged: (next) => setState(() => _cursorNorm = next),
             onThreeFingerTap: _toggleSoftKeyboard,
             onPointerAction: ({

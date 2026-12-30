@@ -24,6 +24,7 @@ class TouchControlSurface extends StatefulWidget {
     required this.onCursorChanged,
     required this.onPointerAction,
     this.onThreeFingerTap,
+    this.showCursor = true,
     required this.child,
   });
 
@@ -39,6 +40,7 @@ class TouchControlSurface extends StatefulWidget {
     int wheelY,
   }) onPointerAction;
   final VoidCallback? onThreeFingerTap;
+  final bool showCursor;
   final Widget child;
 
   @override
@@ -395,7 +397,7 @@ class _TouchControlSurfaceState extends State<TouchControlSurface>
                       );
                     },
                   ),
-                if (widget.mode == TouchInputMode.trackpad)
+                if (widget.showCursor && widget.mode == TouchInputMode.trackpad)
                   Positioned(
                     left: cursorPt.dx - 7,
                     top: cursorPt.dy - 7,

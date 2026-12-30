@@ -2,6 +2,7 @@ package com.solunardesk.solunardesk_mobile
 
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.util.Log
 import android.view.Surface
 import io.flutter.view.TextureRegistry
 import java.nio.ByteBuffer
@@ -50,11 +51,17 @@ private class HardwareSurfaceDecoder(
     width: Int,
     height: Int
 ) {
+    companion object {
+        private const val TAG = "SolunarVideo"
+    }
+
     private var codec: MediaCodec? = null
     private var outputSurface: Surface? = null
     private var currentWidth: Int = width.coerceAtLeast(320)
     private var currentHeight: Int = height.coerceAtLeast(240)
     private var awaitingKeyFrame: Boolean = true
+    private var renderedFrames: Long = 0L
+    private var lastKeyFramePayload: ByteArray? = null
     private val bufferInfo = MediaCodec.BufferInfo()
 
     init {
@@ -67,6 +74,7 @@ private class HardwareSurfaceDecoder(
         currentWidth = width.coerceAtLeast(320)
         currentHeight = height.coerceAtLeast(240)
         awaitingKeyFrame = true
+        renderedFrames = 0L
 
         val surfaceTexture = textureEntry.surfaceTexture()
         surfaceTexture.setDefaultBufferSize(currentWidth, currentHeight)
@@ -83,15 +91,30 @@ private class HardwareSurfaceDecoder(
         mediaCodec.configure(format, surface, null, 0)
         mediaCodec.start()
         codec = mediaCodec
+        Log.i(TAG, "Configured $mimeType (${mediaCodec.name}) ${currentWidth}x${currentHeight}")
     }
 
     @Synchronized
     fun resize(width: Int, height: Int) {
-        configure(width, height)
+        val w = width.coerceAtLeast(320)
+        val h = height.coerceAtLeast(240)
+        currentWidth = w
+        currentHeight = h
+        // Update SurfaceTexture buffer bounds WITHOUT tearing down the running
+        // MediaCodec (H.265/H.264 decoders handle in-band SPS/VPS resolution changes
+        // seamlessly; tearing down here would drop all P-frames until the next IDR).
+        try {
+            textureEntry.surfaceTexture().setDefaultBufferSize(w, h)
+        } catch (e: Throwable) {
+            Log.w(TAG, "setDefaultBufferSize failed: ${e.message}")
+        }
     }
 
     @Synchronized
     fun submitFrame(payload: ByteArray, ptsUs: Long, isKeyFrame: Boolean): Boolean {
+        if (isKeyFrame) {
+            lastKeyFramePayload = payload.copyOf()
+        }
         if (awaitingKeyFrame && !isKeyFrame) {
             return false
         }
@@ -100,27 +123,64 @@ private class HardwareSurfaceDecoder(
             val inputIndex = mediaCodec.dequeueInputBuffer(4_000)
             if (inputIndex >= 0) {
                 val inputBuffer: ByteBuffer? = mediaCodec.getInputBuffer(inputIndex)
-                inputBuffer?.clear()
-                inputBuffer?.put(payload)
-                val flags = if (isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                mediaCodec.queueInputBuffer(inputIndex, 0, payload.size, ptsUs, flags)
-                if (isKeyFrame) {
-                    awaitingKeyFrame = false
+                if (inputBuffer != null && inputBuffer.capacity() >= payload.size) {
+                    inputBuffer.clear()
+                    inputBuffer.put(payload)
+                    val flags = if (isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                    mediaCodec.queueInputBuffer(inputIndex, 0, payload.size, ptsUs, flags)
+                    if (isKeyFrame) {
+                        awaitingKeyFrame = false
+                    }
+                } else {
+                    mediaCodec.queueInputBuffer(inputIndex, 0, 0, 0L, 0)
                 }
             }
 
-            while (true) {
-                val outputIndex = mediaCodec.dequeueOutputBuffer(bufferInfo, 0)
-                if (outputIndex >= 0) {
-                    mediaCodec.releaseOutputBuffer(outputIndex, true)
-                } else {
-                    break
+            drainOutput(mediaCodec)
+            true
+        } catch (e: Throwable) {
+            Log.w(TAG, "Decoder error (${e.message}), reconfiguring $mimeType")
+            configure(currentWidth, currentHeight)
+            val cached = lastKeyFramePayload
+            if (cached != null && !isKeyFrame) {
+                try {
+                    val idx = codec?.dequeueInputBuffer(4_000) ?: -1
+                    if (idx >= 0) {
+                        val buf = codec?.getInputBuffer(idx)
+                        if (buf != null && buf.capacity() >= cached.size) {
+                            buf.clear()
+                            buf.put(cached)
+                            codec?.queueInputBuffer(
+                                idx,
+                                0,
+                                cached.size,
+                                ptsUs,
+                                MediaCodec.BUFFER_FLAG_KEY_FRAME,
+                            )
+                            awaitingKeyFrame = false
+                        }
+                    }
+                } catch (_: Throwable) {
                 }
             }
-            true
-        } catch (_: Throwable) {
-            configure(currentWidth, currentHeight)
             false
+        }
+    }
+
+    private fun drainOutput(mediaCodec: MediaCodec) {
+        while (true) {
+            val outputIndex = mediaCodec.dequeueOutputBuffer(bufferInfo, 0)
+            if (outputIndex >= 0) {
+                mediaCodec.releaseOutputBuffer(outputIndex, true)
+                renderedFrames++
+                if (renderedFrames == 1L) {
+                    Log.i(TAG, "First decoded frame rendered to SurfaceTexture ($mimeType)")
+                }
+            } else if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                Log.i(TAG, "Output format changed: ${mediaCodec.outputFormat}")
+            } else {
+                break
+            }
         }
     }
 
