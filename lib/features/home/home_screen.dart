@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/bridge/mobile_core_bridge.dart';
 import '../../core/l10n/app_strings.dart';
 import '../../core/models/viewer_models.dart';
+import '../../core/services/secure_password_store.dart';
 import '../../core/theme/solunar_brand_mark.dart';
 import '../../core/theme/solunar_palette.dart';
 import '../session/remote_session_screen.dart';
@@ -22,6 +23,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   final TextEditingController _targetController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
   bool _directIpOnly = false;
+  bool _rememberPassword = true;
   bool _obscurePassword = true;
   int _listTab = 0; // 0 = Recent, 1 = Favorites
   Set<String> _onlineIds = const {};
@@ -139,8 +141,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                                 : policy == ScenePolicy.editing444
                                     ? Icons.palette_outlined
                                     : policy == ScenePolicy.officeEco
-                                        ? Icons.eco_outlined
-                                        : Icons.bolt_rounded,
+                                        ? Icons.work_outline_rounded
+                                        : Icons.movie_outlined,
                             size: 20,
                             color: policy == current ? p.accent : p.muted,
                           ),
@@ -197,61 +199,95 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
   }
 
+  Future<void> _connectHost(HostEndpoint host) async {
+    final saved = await ref.read(savedPasswordIdsProvider.notifier).read(host.id);
+    if (!mounted) return;
+    if (saved != null && saved.isNotEmpty) {
+      await _launchSession(
+        host.id,
+        password: saved,
+        directIpOnly: host.directIpOnly,
+        rememberPassword: false,
+      );
+      return;
+    }
+    await _promptPasswordAndLaunch(host);
+  }
+
   Future<void> _promptPasswordAndLaunch(HostEndpoint host) async {
     final s = AppStringsScope.of(context);
     final controller = TextEditingController();
     var obscure = true;
-    final password = await showDialog<String>(
+    var remember = true;
+    final result = await showDialog<(String, bool)>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
           title: Text(s.t('password_dialog_title')),
-          content: TextField(
-            controller: controller,
-            autofocus: true,
-            obscureText: obscure,
-            keyboardType: TextInputType.visiblePassword,
-            autocorrect: false,
-            enableSuggestions: false,
-            enableIMEPersonalizedLearning: false,
-            textInputAction: TextInputAction.go,
-            onSubmitted: (v) {
-              _dismissKeyboard();
-              Navigator.of(ctx).pop(v);
-            },
-            decoration: InputDecoration(
-              hintText: s.t('password_hint'),
-              prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
-              suffixIcon: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  IconButton(
-                    icon: const Icon(Icons.content_paste_rounded, size: 18),
-                    onPressed: () async {
-                      final data = await Clipboard.getData(
-                        Clipboard.kTextPlain,
-                      );
-                      final text = data?.text?.trim() ?? '';
-                      if (text.isNotEmpty) {
-                        controller.text = text;
-                        controller.selection = TextSelection.collapsed(
-                          offset: text.length,
-                        );
-                      }
-                    },
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: controller,
+                autofocus: true,
+                obscureText: obscure,
+                keyboardType: TextInputType.visiblePassword,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
+                textInputAction: TextInputAction.go,
+                onSubmitted: (v) {
+                  _dismissKeyboard();
+                  Navigator.of(ctx).pop((v, remember));
+                },
+                decoration: InputDecoration(
+                  hintText: s.t('password_hint'),
+                  prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
+                  suffixIcon: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        icon: const Icon(Icons.content_paste_rounded, size: 18),
+                        onPressed: () async {
+                          final data = await Clipboard.getData(
+                            Clipboard.kTextPlain,
+                          );
+                          final text = data?.text?.trim() ?? '';
+                          if (text.isNotEmpty) {
+                            controller.text = text;
+                            controller.selection = TextSelection.collapsed(
+                              offset: text.length,
+                            );
+                          }
+                        },
+                      ),
+                      IconButton(
+                        icon: Icon(
+                          obscure
+                              ? Icons.visibility_outlined
+                              : Icons.visibility_off_outlined,
+                          size: 18,
+                        ),
+                        onPressed: () =>
+                            setDialogState(() => obscure = !obscure),
+                      ),
+                    ],
                   ),
-                  IconButton(
-                    icon: Icon(
-                      obscure
-                          ? Icons.visibility_outlined
-                          : Icons.visibility_off_outlined,
-                      size: 18,
-                    ),
-                    onPressed: () => setDialogState(() => obscure = !obscure),
-                  ),
-                ],
+                ),
               ),
-            ),
+              const SizedBox(height: 8),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                controlAffinity: ListTileControlAffinity.leading,
+                title: Text(
+                  s.t('remember_password'),
+                  style: const TextStyle(fontSize: 13),
+                ),
+                value: remember,
+                onChanged: (v) => setDialogState(() => remember = v ?? true),
+              ),
+            ],
           ),
           actions: [
             TextButton(
@@ -264,7 +300,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             FilledButton(
               onPressed: () {
                 _dismissKeyboard();
-                Navigator.of(ctx).pop(controller.text);
+                Navigator.of(ctx).pop((controller.text, remember));
               },
               child: Text(s.t('connect_action')),
             ),
@@ -274,22 +310,39 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
     controller.dispose();
     _dismissKeyboard();
-    if (password == null || !mounted) return;
-    _launchSession(
+    if (result == null || !mounted) return;
+    await _launchSession(
       host.id,
-      password: password,
+      password: result.$1,
       directIpOnly: host.directIpOnly,
+      rememberPassword: result.$2,
     );
   }
 
-  void _launchSession(
+  Future<void> _launchSession(
     String target, {
     required String password,
     required bool directIpOnly,
-  }) {
+    required bool rememberPassword,
+  }) async {
     final cleaned = target.trim();
     if (cleaned.isEmpty) return;
     _dismissKeyboard();
+
+    var effectivePassword = password;
+    if (effectivePassword.isEmpty) {
+      final saved =
+          await ref.read(savedPasswordIdsProvider.notifier).read(cleaned);
+      if (saved != null && saved.isNotEmpty) {
+        effectivePassword = saved;
+      }
+    } else if (rememberPassword) {
+      await ref
+          .read(savedPasswordIdsProvider.notifier)
+          .save(cleaned, effectivePassword);
+    }
+
+    if (!mounted) return;
 
     ref
         .read(hostListProvider.notifier)
@@ -300,7 +353,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       MaterialPageRoute<void>(
         builder: (_) => RemoteSessionScreen(
           target: cleaned,
-          password: password,
+          password: effectivePassword,
           directIpOnly: directIpOnly,
           initialScene: settings.defaultScene,
         ),
@@ -312,6 +365,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   Widget build(BuildContext context) {
     final hosts = ref.watch(hostListProvider);
     final settings = ref.watch(viewerSettingsProvider);
+    final savedIds = ref.watch(savedPasswordIdsProvider);
     final favorites = hosts.where((h) => h.isFavorite).toList();
     final displayed = _listTab == 0 ? hosts : favorites;
     final nativeLoaded = MobileCoreBridge.instance.isNativeLoaded;
@@ -553,6 +607,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     _targetController.text,
                     password: _passwordController.text,
                     directIpOnly: _directIpOnly,
+                    rememberPassword: _rememberPassword,
                   ),
                   decoration: InputDecoration(
                     hintText: s.t('password_hint'),
@@ -585,6 +640,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                       onTap: () =>
                           setState(() => _directIpOnly = !_directIpOnly),
                     ),
+                    const SizedBox(width: 8),
+                    _PillToggle(
+                      label: s.t('remember_password'),
+                      icon: Icons.key_outlined,
+                      selected: _rememberPassword,
+                      onTap: () => setState(
+                        () => _rememberPassword = !_rememberPassword,
+                      ),
+                    ),
                     const Spacer(),
                     _GlowConnectButton(
                       label: s.t('connect_action'),
@@ -592,6 +656,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                         _targetController.text,
                         password: _passwordController.text,
                         directIpOnly: _directIpOnly,
+                        rememberPassword: _rememberPassword,
                       ),
                     ),
                   ],
@@ -676,19 +741,27 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             for (final host in displayed)
               _HostCard(
                 host: host,
+                hasSavedPassword: savedIds.contains(
+                  SecurePasswordStore.normalizePeerId(host.id),
+                ),
                 isOnline: (!host.directIpOnly &&
                         _isNumericPeerId(host.id) &&
                         _presenceChecked)
                     ? _onlineIds.contains(host.id.replaceAll(RegExp(r'\s+'), ''))
                     : null,
-                onConnect: () => _promptPasswordAndLaunch(host),
+                onConnect: () => _connectHost(host),
                 onToggleFavorite: () =>
                     ref.read(hostListProvider.notifier).toggleFavorite(host.id),
                 onRename: (alias) => ref
                     .read(hostListProvider.notifier)
                     .renameHost(host.id, alias),
-                onRemove: () =>
-                    ref.read(hostListProvider.notifier).removeHost(host.id),
+                onClearPassword: () => ref
+                    .read(savedPasswordIdsProvider.notifier)
+                    .delete(host.id),
+                onRemove: () {
+                  ref.read(savedPasswordIdsProvider.notifier).delete(host.id);
+                  ref.read(hostListProvider.notifier).removeHost(host.id);
+                },
               ),
             ],
           ),
@@ -727,7 +800,7 @@ class _GlowConnectButton extends StatelessWidget {
           borderRadius: BorderRadius.circular(12),
           onTap: onTap,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 11),
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -771,7 +844,7 @@ class _PillToggle extends StatelessWidget {
       onTap: onTap,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 160),
-        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         decoration: BoxDecoration(
           color: selected ? p.primarySoft : p.surfaceElevated,
           borderRadius: BorderRadius.circular(10),
@@ -784,15 +857,15 @@ class _PillToggle extends StatelessWidget {
           children: [
             Icon(
               icon,
-              size: 15,
+              size: 14,
               color: selected ? p.accent : p.muted,
             ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 5),
             Text(
               label,
               style: TextStyle(
                 color: selected ? p.onPrimarySoft : p.muted,
-                fontSize: 12,
+                fontSize: 11.5,
                 fontWeight: FontWeight.w600,
               ),
             ),
@@ -870,18 +943,22 @@ class _SegmentTab extends StatelessWidget {
 class _HostCard extends StatelessWidget {
   const _HostCard({
     required this.host,
+    required this.hasSavedPassword,
     required this.onConnect,
     required this.onToggleFavorite,
     required this.onRename,
+    required this.onClearPassword,
     required this.onRemove,
     this.isOnline,
   });
 
   final HostEndpoint host;
+  final bool hasSavedPassword;
   final bool? isOnline;
   final VoidCallback onConnect;
   final VoidCallback onToggleFavorite;
   final ValueChanged<String> onRename;
+  final VoidCallback onClearPassword;
   final VoidCallback onRemove;
 
   IconData _platformIcon(String platform) {
@@ -961,6 +1038,21 @@ class _HostCard extends StatelessWidget {
                       _showRenameDialog(context);
                     },
                   ),
+                  if (hasSavedPassword)
+                    ListTile(
+                      leading: Icon(Icons.key_off_outlined, color: p.warn),
+                      title: Text(
+                        s.t('clear_saved_password'),
+                        style: TextStyle(
+                          color: p.warn,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        onClearPassword();
+                      },
+                    ),
                   ListTile(
                     leading: Icon(Icons.delete_outline_rounded, color: p.err),
                     title: Text(
@@ -1037,15 +1129,29 @@ class _HostCard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: p.text,
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                      ),
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: p.text,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                        if (hasSavedPassword) ...[
+                          const SizedBox(width: 6),
+                          Icon(
+                            Icons.key_rounded,
+                            size: 13,
+                            color: p.ok,
+                          ),
+                        ],
+                      ],
                     ),
                     const SizedBox(height: 3),
                     Text(

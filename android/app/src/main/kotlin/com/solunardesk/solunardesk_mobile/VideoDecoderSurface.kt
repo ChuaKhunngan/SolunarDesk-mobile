@@ -1,6 +1,7 @@
 package com.solunardesk.solunardesk_mobile
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
@@ -14,9 +15,20 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
+data class SurfaceInitResult(
+    val textureId: Long,
+    val isHardware: Boolean,
+    val codecName: String,
+)
+
 /**
- * Zero-copy hardware video decoder pipeline for modern Android (API 31+):
+ * Zero-copy hardware-first video decoder pipeline for modern Android:
  * Encoded H.265 / H.264 / AV1 NAL units -> MediaCodec -> Surface -> FlutterTexture.
+ *
+ * On physical devices, hardware-accelerated codecs are strictly prioritized for
+ * power efficiency and thermal headroom, falling back to software only if all
+ * hardware candidates fail initialization. On emulators (or when hardware decode
+ * is explicitly disabled in Settings), software codecs are preferred for stability.
  *
  * All MediaCodec operations run on a dedicated single-thread worker so the
  * Android Main Thread (and Flutter UI / Back navigation) can never stall or ANR.
@@ -30,11 +42,11 @@ class VideoDecoderRegistry(private val textureRegistry: TextureRegistry) {
 
     /**
      * Returns preferred codec wire code: 1=H264, 2=H265 (HEVC).
-     * Emulators stay on H.264 for software codec stability; physical Android devices
-     * automatically prefer hardware-accelerated HEVC when available (~40% lower bitrate).
+     * Emulators or software-decode mode stay on H.264 for lower CPU cost and stability;
+     * physical Android devices with hardware decode enabled prefer HW HEVC (~40% lower bitrate).
      */
-    fun queryPreferredCodec(): Int {
-        if (HardwareSurfaceDecoder.isEmulator()) {
+    fun queryPreferredCodec(preferHardware: Boolean = true): Int {
+        if (!preferHardware || HardwareSurfaceDecoder.isEmulator()) {
             return 1
         }
         return try {
@@ -42,12 +54,7 @@ class VideoDecoderRegistry(private val textureRegistry: TextureRegistry) {
             val hasHwHevc = infos.any { info ->
                 !info.isEncoder &&
                     info.supportedTypes.any { it.equals("video/hevc", ignoreCase = true) } &&
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        info.isHardwareAccelerated
-                    } else {
-                        !info.name.startsWith("OMX.google.", ignoreCase = true) &&
-                            !info.name.startsWith("c2.android.", ignoreCase = true)
-                    }
+                    HardwareSurfaceDecoder.isHardwareCodec(info)
             }
             if (hasHwHevc) 2 else 1
         } catch (_: Throwable) {
@@ -59,16 +66,19 @@ class VideoDecoderRegistry(private val textureRegistry: TextureRegistry) {
         mimeType: String,
         width: Int,
         height: Int,
-        onComplete: (Result<Long>) -> Unit,
+        preferHardware: Boolean = true,
+        onComplete: (Result<SurfaceInitResult>) -> Unit,
     ) {
         val entry = textureRegistry.createSurfaceTexture()
         val textureId = entry.id()
-        val decoder = HardwareSurfaceDecoder(entry, mimeType, width, height)
+        val decoder = HardwareSurfaceDecoder(entry, mimeType, width, height, preferHardware)
         decoders[textureId] = decoder
         worker.execute {
             try {
-                decoder.initialize()
-                mainHandler.post { onComplete(Result.success(textureId)) }
+                val (isHw, codecName) = decoder.initialize()
+                mainHandler.post {
+                    onComplete(Result.success(SurfaceInitResult(textureId, isHw, codecName)))
+                }
             } catch (e: Throwable) {
                 decoders.remove(textureId)
                 decoder.releaseCodecOnly()
@@ -132,11 +142,17 @@ class VideoDecoderRegistry(private val textureRegistry: TextureRegistry) {
     }
 }
 
+private data class CodecCandidate(
+    val name: String,
+    val isHardware: Boolean,
+)
+
 private class HardwareSurfaceDecoder(
     private val textureEntry: TextureRegistry.SurfaceTextureEntry,
     private val mimeType: String,
     width: Int,
     height: Int,
+    private val preferHardware: Boolean,
 ) {
     companion object {
         private const val TAG = "SolunarVideo"
@@ -157,24 +173,64 @@ private class HardwareSurfaceDecoder(
                 product.contains("emulator")
         }
 
-        private fun createCodecForMime(mimeType: String): MediaCodec {
-            if (isEmulator()) {
-                try {
-                    val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-                    val swCodec = infos.firstOrNull { info ->
-                        !info.isEncoder &&
-                            info.name.startsWith("c2.android.", ignoreCase = true) &&
-                            info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
-                    }
-                    if (swCodec != null) {
-                        Log.i(TAG, "Emulator detected; selecting software codec ${swCodec.name}")
-                        return MediaCodec.createByCodecName(swCodec.name)
-                    }
-                } catch (e: Throwable) {
-                    Log.w(TAG, "Software codec lookup failed: ${e.message}")
+        fun isHardwareCodec(info: MediaCodecInfo): Boolean {
+            val lower = info.name.lowercase()
+            if (lower.startsWith("c2.android.") ||
+                lower.startsWith("omx.google.") ||
+                lower.startsWith("omx.ffmpeg.") ||
+                lower.contains(".sw.") ||
+                lower.contains("software")
+            ) {
+                return false
+            }
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                info.isHardwareAccelerated && !info.isSoftwareOnly
+            } else {
+                true
+            }
+        }
+
+        private fun orderedCandidates(
+            mimeType: String,
+            preferHardware: Boolean,
+        ): List<CodecCandidate> {
+            val infos = try {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            } catch (e: Throwable) {
+                Log.w(TAG, "Failed to enumerate MediaCodecList: ${e.message}")
+                return emptyList()
+            }
+
+            val hwList = mutableListOf<CodecCandidate>()
+            val swC2List = mutableListOf<CodecCandidate>()
+            val swOtherList = mutableListOf<CodecCandidate>()
+
+            for (info in infos) {
+                if (info.isEncoder) continue
+                if (!info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }) continue
+                val lower = info.name.lowercase()
+                // Skip secure DRM-only decoders (.secure) which cannot render to SurfaceTexture.
+                if (lower.endsWith(".secure")) continue
+
+                if (isHardwareCodec(info)) {
+                    hwList.add(CodecCandidate(info.name, true))
+                } else if (lower.startsWith("c2.android.")) {
+                    swC2List.add(CodecCandidate(info.name, false))
+                } else {
+                    swOtherList.add(CodecCandidate(info.name, false))
                 }
             }
-            return MediaCodec.createDecoderByType(mimeType)
+
+            // Sort HW codecs to prefer modern Codec2 vendor decoders (c2.qti/c2.mtk/c2.exynos/c2.rk)
+            // over legacy OMX decoders when both exist.
+            hwList.sortBy { if (it.name.lowercase().startsWith("c2.")) 0 else 1 }
+
+            val useHwFirst = preferHardware && !isEmulator()
+            return if (useHwFirst) {
+                hwList + swC2List + swOtherList
+            } else {
+                swC2List + swOtherList + hwList
+            }
         }
     }
 
@@ -187,10 +243,13 @@ private class HardwareSurfaceDecoder(
     private var loggedFirstKeyFrame: Boolean = false
     private var lastKeyFramePayload: ByteArray? = null
     private var released: Boolean = false
+    private var activeIsHardware: Boolean = false
+    private var activeCodecName: String = ""
     private val bufferInfo = MediaCodec.BufferInfo()
 
-    fun initialize() {
+    fun initialize(): Pair<Boolean, String> {
         configure(currentWidth, currentHeight)
+        return Pair(activeIsHardware, activeCodecName)
     }
 
     @Synchronized
@@ -205,41 +264,64 @@ private class HardwareSurfaceDecoder(
         val surface = Surface(textureEntry.surfaceTexture())
         outputSurface = surface
 
-        val attempts = listOf(
+        val candidates = orderedCandidates(mimeType, preferHardware)
+        val dimAttempts = listOf(
             Triple(currentWidth, currentHeight, true),
+            Triple(currentWidth, currentHeight, false),
             Triple(1920, 1080, false),
         )
-        for ((w, h, lowLatency) in attempts) {
-            var candidate: MediaCodec? = null
-            try {
-                val format = MediaFormat.createVideoFormat(mimeType, w, h).apply {
-                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_BYTES)
-                    if (lowLatency) {
-                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                        setInteger(MediaFormat.KEY_PRIORITY, 0)
-                    }
-                }
-                candidate = createCodecForMime(mimeType)
-                candidate.configure(format, surface, null, 0)
-                candidate.start()
-                codec = candidate
-                Log.i(
-                    TAG,
-                    "Configured $mimeType (${candidate.name}) ${w}x${h} lowLatency=$lowLatency",
-                )
-                return
-            } catch (e: Throwable) {
-                Log.w(
-                    TAG,
-                    "Configure attempt ${w}x${h} lowLatency=$lowLatency failed: ${e.message}",
-                )
+
+        for (cand in candidates) {
+            for ((w, h, lowLatency) in dimAttempts) {
+                var instance: MediaCodec? = null
                 try {
-                    candidate?.release()
-                } catch (_: Throwable) {
+                    val format = MediaFormat.createVideoFormat(mimeType, w, h).apply {
+                        setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_BYTES)
+                        if (lowLatency) {
+                            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                            setInteger(MediaFormat.KEY_PRIORITY, 0)
+                        }
+                    }
+                    instance = MediaCodec.createByCodecName(cand.name)
+                    instance.configure(format, surface, null, 0)
+                    instance.start()
+                    codec = instance
+                    activeIsHardware = cand.isHardware
+                    activeCodecName = cand.name
+                    Log.i(
+                        TAG,
+                        "Configured $mimeType (${cand.name}, hw=${cand.isHardware}) ${w}x${h} lowLatency=$lowLatency",
+                    )
+                    return
+                } catch (e: Throwable) {
+                    Log.w(
+                        TAG,
+                        "Codec ${cand.name} ${w}x${h} lowLatency=$lowLatency failed: ${e.message}",
+                    )
+                    try {
+                        instance?.release()
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         }
-        Log.e(TAG, "All MediaCodec configure attempts failed for $mimeType")
+
+        // Final fallback: platform default decoder by MIME type
+        try {
+            val format = MediaFormat.createVideoFormat(mimeType, 1920, 1080).apply {
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_BYTES)
+            }
+            val fallback = MediaCodec.createDecoderByType(mimeType)
+            fallback.configure(format, surface, null, 0)
+            fallback.start()
+            codec = fallback
+            activeCodecName = fallback.name
+            activeIsHardware = !fallback.name.lowercase().startsWith("c2.android.") &&
+                !fallback.name.lowercase().startsWith("omx.google.")
+            Log.i(TAG, "Configured fallback $mimeType (${fallback.name}, hw=$activeIsHardware)")
+        } catch (e: Throwable) {
+            Log.e(TAG, "All MediaCodec configure attempts failed for $mimeType: ${e.message}")
+        }
     }
 
     @Synchronized
@@ -256,7 +338,10 @@ private class HardwareSurfaceDecoder(
             if (!loggedFirstKeyFrame) {
                 loggedFirstKeyFrame = true
                 val head = payload.take(24).joinToString(" ") { "%02x".format(it) }
-                Log.i(TAG, "First keyframe ($mimeType) size=${payload.size} head=[$head]")
+                Log.i(
+                    TAG,
+                    "First keyframe ($mimeType, hw=$activeIsHardware, codec=$activeCodecName) size=${payload.size} head=[$head]",
+                )
             }
         }
         if (awaitingKeyFrame && !isKeyFrame) {
@@ -342,7 +427,10 @@ private class HardwareSurfaceDecoder(
             mediaCodec.releaseOutputBuffer(latestIndex, true)
             renderedFrames++
             if (renderedFrames == 1L) {
-                Log.i(TAG, "First decoded frame rendered to SurfaceTexture ($mimeType)")
+                Log.i(
+                    TAG,
+                    "First decoded frame rendered ($mimeType, hw=$activeIsHardware, codec=$activeCodecName)",
+                )
             } else if (renderedFrames % 120L == 0L) {
                 Log.i(TAG, "Rendered $renderedFrames frames ($mimeType)")
             }

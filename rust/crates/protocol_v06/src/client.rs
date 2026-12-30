@@ -331,12 +331,16 @@ async fn run_session_loop(
                             custom_fps,
                             disable_audio,
                             scene_policy,
+                            fps_mode,
+                            max_bitrate_kbps,
                         } => {
                             let bytes = encode_option_message(
                                 image_quality,
                                 custom_fps,
                                 disable_audio,
                                 scene_policy,
+                                fps_mode,
+                                max_bitrate_kbps,
                             );
                             writer.send_frame(&bytes).await
                         }
@@ -461,9 +465,14 @@ async fn authenticate_session(
                     &cfg.client_id,
                     &cfg.client_name,
                     session_id,
-                    "1.0.0",
+                    "0.9.1",
                     cfg.preferred_codec,
                     cfg.max_fps,
+                    cfg.image_quality,
+                    cfg.scene_policy,
+                    cfg.fps_mode,
+                    cfg.max_bitrate_kbps,
+                    cfg.disable_audio,
                 );
                 stream.send_frame(&login).await?;
                 login_sent = true;

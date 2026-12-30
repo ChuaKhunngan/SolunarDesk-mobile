@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/l10n/app_strings.dart';
 import '../../core/models/viewer_models.dart';
+import '../../core/services/secure_password_store.dart';
 import '../../core/theme/solunar_brand_mark.dart';
 import '../../core/theme/solunar_palette.dart';
 
@@ -30,10 +31,37 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     super.dispose();
   }
 
+  Future<void> _confirmClearAllPasswords() async {
+    final s = AppStringsScope.of(context);
+    final p = SolunarPalette.of(context);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(s.t('clear_all_passwords')),
+        content: Text(s.t('clear_all_passwords_confirm')),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(s.t('cancel')),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: p.err),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(s.t('clear')),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await ref.read(savedPasswordIdsProvider.notifier).clearAll();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(viewerSettingsProvider);
     final notifier = ref.read(viewerSettingsProvider.notifier);
+    final savedIds = ref.watch(savedPasswordIdsProvider);
     final s = AppStringsScope.of(context);
     final p = SolunarPalette.of(context);
 
@@ -179,6 +207,62 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ),
                 ),
                 Divider(height: 1, color: p.border),
+                SwitchListTile(
+                  title: Text(
+                    s.t('prefer_hw_decode'),
+                    style: TextStyle(
+                      color: p.text,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    s.t('prefer_hw_decode_sub'),
+                    style: TextStyle(color: p.muted, fontSize: 11),
+                  ),
+                  value: settings.preferHardwareDecode,
+                  onChanged: notifier.setPreferHardwareDecode,
+                ),
+                Divider(height: 1, color: p.border),
+                SwitchListTile(
+                  title: Text(
+                    s.t('keep_screen_on'),
+                    style: TextStyle(
+                      color: p.text,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  value: settings.keepScreenOn,
+                  onChanged: notifier.setKeepScreenOn,
+                ),
+                Divider(height: 1, color: p.border),
+                SwitchListTile(
+                  title: Text(
+                    s.t('mute_by_default'),
+                    style: TextStyle(
+                      color: p.text,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  value: settings.muteAudioByDefault,
+                  onChanged: notifier.setMuteAudioByDefault,
+                ),
+                Divider(height: 1, color: p.border),
+                SwitchListTile(
+                  title: Text(
+                    s.t('show_hud'),
+                    style: TextStyle(
+                      color: p.text,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  value: settings.showHudByDefault,
+                  onChanged: notifier.setShowHudByDefault,
+                ),
+                Divider(height: 1, color: p.border),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
                   child: Column(
@@ -217,19 +301,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     ],
                   ),
                 ),
-                Divider(height: 1, color: p.border),
-                SwitchListTile(
-                  title: Text(
-                    s.t('show_hud'),
-                    style: TextStyle(
-                      color: p.text,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  value: settings.showHudByDefault,
-                  onChanged: notifier.setShowHudByDefault,
-                ),
               ],
             ),
           ),
@@ -253,19 +324,41 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         Icon(Icons.dns_outlined, size: 19, color: p.muted),
                   ),
                 ),
-                const SizedBox(height: 8),
-                SwitchListTile(
+                const SizedBox(height: 12),
+                Divider(height: 1, color: p.border),
+                const SizedBox(height: 4),
+                ListTile(
                   contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.key_outlined, size: 20, color: p.muted),
                   title: Text(
-                    s.t('probe_443'),
+                    s.t('clear_all_passwords'),
                     style: TextStyle(
                       color: p.text,
                       fontSize: 14,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
-                  value: settings.preferPort443Probe,
-                  onChanged: notifier.setPreferPort443Probe,
+                  subtitle: Text(
+                    savedIds.isEmpty
+                        ? s.t('clear_all_passwords_empty')
+                        : '${savedIds.length}',
+                    style: TextStyle(
+                      color: p.muted,
+                      fontSize: 12,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  trailing: TextButton(
+                    onPressed:
+                        savedIds.isEmpty ? null : _confirmClearAllPasswords,
+                    child: Text(
+                      s.t('clear'),
+                      style: TextStyle(
+                        color: savedIds.isEmpty ? p.placeholder : p.err,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -278,7 +371,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 const SolunarBrandMark(size: 26),
                 const SizedBox(width: 12),
                 Text(
-                  '${s.t('brand')} v0.9.0',
+                  '${s.t('brand')} v0.9.1',
                   style: TextStyle(
                     color: p.text,
                     fontSize: 14,

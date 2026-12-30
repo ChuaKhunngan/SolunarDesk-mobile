@@ -7,10 +7,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../l10n/app_strings.dart';
 
 enum ScenePolicy {
-  officeEco(1, 'scene_office', 'VFR · 60Hz · 15M'),
-  balanced(2, 'scene_balanced', 'VFR · 60Hz · 30M'),
-  editing444(3, 'scene_editing', 'VFR · 60Hz · 60M'),
-  gamingLowLatency(4, 'scene_gaming', 'CFR · 120Hz · 60M');
+  officeEco(1, 'scene_office', 'VFR · 60fps · 4M'),
+  balanced(2, 'scene_balanced', 'CFR · 60fps · 25M'),
+  editing444(3, 'scene_editing', 'VFR · 60fps · 40M'),
+  gamingLowLatency(4, 'scene_gaming', 'CFR · 120fps · 50M');
 
   const ScenePolicy(this.wireCode, this.l10nKey, this.spec);
 
@@ -148,7 +148,9 @@ class ViewerSettings {
     this.defaultScene = ScenePolicy.balanced,
     this.touchMode = TouchInputMode.trackpad,
     this.signalServer = '',
-    this.preferPort443Probe = true,
+    this.preferHardwareDecode = true,
+    this.keepScreenOn = true,
+    this.muteAudioByDefault = false,
     this.showHudByDefault = true,
     this.overlayOpacity = 0.72,
   });
@@ -158,7 +160,9 @@ class ViewerSettings {
   final ScenePolicy defaultScene;
   final TouchInputMode touchMode;
   final String signalServer;
-  final bool preferPort443Probe;
+  final bool preferHardwareDecode;
+  final bool keepScreenOn;
+  final bool muteAudioByDefault;
   final bool showHudByDefault;
   final double overlayOpacity;
 
@@ -168,7 +172,9 @@ class ViewerSettings {
     ScenePolicy? defaultScene,
     TouchInputMode? touchMode,
     String? signalServer,
-    bool? preferPort443Probe,
+    bool? preferHardwareDecode,
+    bool? keepScreenOn,
+    bool? muteAudioByDefault,
     bool? showHudByDefault,
     double? overlayOpacity,
   }) {
@@ -178,7 +184,9 @@ class ViewerSettings {
       defaultScene: defaultScene ?? this.defaultScene,
       touchMode: touchMode ?? this.touchMode,
       signalServer: signalServer ?? this.signalServer,
-      preferPort443Probe: preferPort443Probe ?? this.preferPort443Probe,
+      preferHardwareDecode: preferHardwareDecode ?? this.preferHardwareDecode,
+      keepScreenOn: keepScreenOn ?? this.keepScreenOn,
+      muteAudioByDefault: muteAudioByDefault ?? this.muteAudioByDefault,
       showHudByDefault: showHudByDefault ?? this.showHudByDefault,
       overlayOpacity: overlayOpacity ?? this.overlayOpacity,
     );
@@ -207,7 +215,9 @@ class ViewerSettingsNotifier extends StateNotifier<ViewerSettings> {
         touchMode: TouchInputMode.values[(map['touchMode'] as int? ?? 0)
             .clamp(0, TouchInputMode.values.length - 1)],
         signalServer: (map['signalServer'] as String?) ?? '',
-        preferPort443Probe: map['preferPort443Probe'] as bool? ?? true,
+        preferHardwareDecode: map['preferHardwareDecode'] as bool? ?? true,
+        keepScreenOn: map['keepScreenOn'] as bool? ?? true,
+        muteAudioByDefault: map['muteAudioByDefault'] as bool? ?? false,
         showHudByDefault: map['showHudByDefault'] as bool? ?? true,
         overlayOpacity:
             ((map['overlayOpacity'] as num?)?.toDouble() ?? 0.72).clamp(0.25, 1.0),
@@ -228,7 +238,9 @@ class ViewerSettingsNotifier extends StateNotifier<ViewerSettings> {
           'defaultScene': state.defaultScene.wireCode,
           'touchMode': state.touchMode.index,
           'signalServer': state.signalServer,
-          'preferPort443Probe': state.preferPort443Probe,
+          'preferHardwareDecode': state.preferHardwareDecode,
+          'keepScreenOn': state.keepScreenOn,
+          'muteAudioByDefault': state.muteAudioByDefault,
           'showHudByDefault': state.showHudByDefault,
           'overlayOpacity': state.overlayOpacity,
         }),
@@ -261,8 +273,18 @@ class ViewerSettingsNotifier extends StateNotifier<ViewerSettings> {
     _persist();
   }
 
-  void setPreferPort443Probe(bool enabled) {
-    state = state.copyWith(preferPort443Probe: enabled);
+  void setPreferHardwareDecode(bool enabled) {
+    state = state.copyWith(preferHardwareDecode: enabled);
+    _persist();
+  }
+
+  void setKeepScreenOn(bool enabled) {
+    state = state.copyWith(keepScreenOn: enabled);
+    _persist();
+  }
+
+  void setMuteAudioByDefault(bool enabled) {
+    state = state.copyWith(muteAudioByDefault: enabled);
     _persist();
   }
 

@@ -10,6 +10,7 @@ import '../../core/bridge/mobile_core_bridge.dart';
 import '../../core/bridge/video_surface_bridge.dart';
 import '../../core/l10n/app_strings.dart';
 import '../../core/models/viewer_models.dart';
+import '../../core/services/secure_password_store.dart';
 import '../../core/theme/solunar_brand_mark.dart';
 import 'widgets/floating_session_dock.dart';
 import 'widgets/remote_keyboard_deck.dart';
@@ -39,6 +40,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
     with WidgetsBindingObserver {
   int _sessionHandle = 0;
   int _preferredCodec = 1;
+  late String _password;
   late ScenePolicy _scene;
   late TouchInputMode _touchMode;
   late bool _showHud;
@@ -64,6 +66,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
   Timer? _autoReconnectTimer;
 
   int? _textureId;
+  bool _isHardwareDecode = false;
   String _surfaceMimeType = 'video/avc';
   int _surfaceWidth = 1920;
   int _surfaceHeight = 1080;
@@ -92,12 +95,17 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
       DeviceOrientation.landscapeRight,
     ]);
 
-    VideoSurfaceBridge.setKeepScreenOn(true);
-
     final settings = ref.read(viewerSettingsProvider);
+    VideoSurfaceBridge.setKeepScreenOn(settings.keepScreenOn);
+
+    _password = widget.password;
     _scene = widget.initialScene;
     _touchMode = settings.touchMode;
     _showHud = settings.showHudByDefault;
+    _muted = settings.muteAudioByDefault;
+    if (_muted) {
+      AudioPlayerBridge.setMuted(true);
+    }
 
     _bootstrapSession();
     _telemetryTimer = Timer.periodic(
@@ -111,7 +119,10 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
   }
 
   Future<void> _bootstrapSession() async {
-    final codec = await VideoSurfaceBridge.queryPreferredCodec();
+    final preferHw = ref.read(viewerSettingsProvider).preferHardwareDecode;
+    final codec = await VideoSurfaceBridge.queryPreferredCodec(
+      preferHardware: preferHw,
+    );
     if (!mounted) return;
     _preferredCodec = codec;
     _openNativeSession();
@@ -126,12 +137,90 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
     _peerMetaSynced = false;
     _sessionHandle = MobileCoreBridge.instance.openSession(
       target: widget.target,
-      password: widget.password,
+      password: _password,
       signalServer: settings.signalServer,
       scene: _scene,
       directIpOnly: widget.directIpOnly,
       preferredCodec: _preferredCodec,
     );
+    if (_muted && _sessionHandle != 0) {
+      MobileCoreBridge.instance.setAudioMuted(_sessionHandle, true);
+    }
+  }
+
+  Future<void> _promptNewPasswordAndReconnect() async {
+    final s = AppStringsScope.of(context);
+    final ctrl = TextEditingController();
+    var obscure = true;
+    var remember = true;
+    final res = await showDialog<(String, bool)>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text(s.t('password_dialog_title')),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: ctrl,
+                autofocus: true,
+                obscureText: obscure,
+                keyboardType: TextInputType.visiblePassword,
+                autocorrect: false,
+                enableSuggestions: false,
+                textInputAction: TextInputAction.go,
+                onSubmitted: (v) => Navigator.of(ctx).pop((v, remember)),
+                decoration: InputDecoration(
+                  hintText: s.t('password_hint'),
+                  prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
+                  suffixIcon: IconButton(
+                    icon: Icon(
+                      obscure
+                          ? Icons.visibility_outlined
+                          : Icons.visibility_off_outlined,
+                      size: 18,
+                    ),
+                    onPressed: () => setDialogState(() => obscure = !obscure),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                controlAffinity: ListTileControlAffinity.leading,
+                title: Text(
+                  s.t('remember_password'),
+                  style: const TextStyle(fontSize: 13),
+                ),
+                value: remember,
+                onChanged: (v) => setDialogState(() => remember = v ?? true),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: Text(s.t('cancel')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop((ctrl.text, remember)),
+              child: Text(s.t('connect_action')),
+            ),
+          ],
+        ),
+      ),
+    );
+    ctrl.dispose();
+    if (res == null || !mounted) return;
+    _password = res.$1;
+    if (res.$2 && _password.isNotEmpty) {
+      await ref.read(savedPasswordIdsProvider.notifier).save(widget.target, _password);
+    } else {
+      await ref.read(savedPasswordIdsProvider.notifier).delete(widget.target);
+    }
+    if (!mounted) return;
+    _reconnect(manual: true);
   }
 
   void _reconnect({bool manual = true}) {
@@ -207,11 +296,14 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
     _surfaceBusy = true;
     try {
       final oldId = _textureId;
-      final id = await VideoSurfaceBridge.createSurface(
+      final preferHw = ref.read(viewerSettingsProvider).preferHardwareDecode;
+      final surfaceInfo = await VideoSurfaceBridge.createSurface(
         mimeType: mimeType,
         width: width,
         height: height,
+        preferHardware: preferHw,
       );
+      final id = surfaceInfo?.textureId;
       if (!mounted) {
         if (id != null) {
           await VideoSurfaceBridge.releaseSurface(id);
@@ -223,6 +315,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
       }
       setState(() {
         _textureId = id;
+        _isHardwareDecode = surfaceInfo?.isHardware ?? false;
         _surfaceMimeType = mimeType;
         _surfaceWidth = width;
         _surfaceHeight = height;
@@ -303,13 +396,16 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
     super.dispose();
   }
 
-  String get _activeCodecLabel => switch (_surfaceMimeType) {
-        'video/hevc' => 'H.265',
-        'video/av01' => 'AV1',
-        'video/x-vnd.on2.vp9' => 'VP9',
-        'video/x-vnd.on2.vp8' => 'VP8',
-        _ => 'H.264',
-      };
+  String get _activeCodecLabel {
+    final base = switch (_surfaceMimeType) {
+      'video/hevc' => 'H.265',
+      'video/av01' => 'AV1',
+      'video/x-vnd.on2.vp9' => 'VP9',
+      'video/x-vnd.on2.vp8' => 'VP8',
+      _ => 'H.264',
+    };
+    return '$base ${_isHardwareDecode ? 'HW' : 'SW'}';
+  }
 
   void _requestKeyframeRefresh() {
     if (_sessionHandle == 0) return;
@@ -577,8 +673,10 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
                             ),
                             const SizedBox(height: 18),
                             if (isDisconnectedOrError)
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
+                              Wrap(
+                                spacing: 10,
+                                runSpacing: 8,
+                                alignment: WrapAlignment.center,
                                 children: [
                                   OutlinedButton.icon(
                                     onPressed: () =>
@@ -589,15 +687,24 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
                                     ),
                                     label: Text(s.t('back')),
                                   ),
-                                  const SizedBox(width: 10),
-                                  FilledButton.icon(
-                                    onPressed: _reconnect,
-                                    icon: const Icon(
-                                      Icons.refresh_rounded,
-                                      size: 16,
+                                  if (_isAuthRejection(t.lastError))
+                                    FilledButton.icon(
+                                      onPressed: _promptNewPasswordAndReconnect,
+                                      icon: const Icon(
+                                        Icons.key_rounded,
+                                        size: 16,
+                                      ),
+                                      label: Text(s.t('enter_new_password')),
+                                    )
+                                  else
+                                    FilledButton.icon(
+                                      onPressed: _reconnect,
+                                      icon: const Icon(
+                                        Icons.refresh_rounded,
+                                        size: 16,
+                                      ),
+                                      label: Text(s.t('reconnect')),
                                     ),
-                                    label: Text(s.t('reconnect')),
-                                  ),
                                 ],
                               )
                             else

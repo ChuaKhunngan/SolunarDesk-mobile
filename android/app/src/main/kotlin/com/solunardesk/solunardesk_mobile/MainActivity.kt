@@ -10,10 +10,12 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val VIDEO_CHANNEL = "com.solunardesk.mobile/video_surface"
         private const val AUDIO_CHANNEL = "com.solunardesk.mobile/audio_player"
+        private const val SECURE_CHANNEL = "com.solunardesk.mobile/secure_store"
     }
 
     private var videoRegistry: VideoDecoderRegistry? = null
     private var audioPlayer: AudioDecoderPlayer? = null
+    private var secureStore: SecureCredentialStore? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -24,8 +26,10 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         val registry = VideoDecoderRegistry(flutterEngine.renderer)
         val audio = AudioDecoderPlayer()
+        val vault = SecureCredentialStore(applicationContext)
         videoRegistry = registry
         audioPlayer = audio
+        secureStore = vault
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, VIDEO_CHANNEL)
             .setMethodCallHandler { call, result ->
@@ -34,9 +38,18 @@ class MainActivity : FlutterActivity() {
                         val mime = call.argument<String>("mimeType") ?: "video/hevc"
                         val width = call.argument<Int>("width") ?: 1920
                         val height = call.argument<Int>("height") ?: 1080
-                        registry.createSurface(mime, width, height) { outcome ->
+                        val preferHardware = call.argument<Boolean>("preferHardware") ?: true
+                        registry.createSurface(mime, width, height, preferHardware) { outcome ->
                             outcome.fold(
-                                onSuccess = { id -> result.success(id) },
+                                onSuccess = { info ->
+                                    result.success(
+                                        mapOf(
+                                            "textureId" to info.textureId,
+                                            "isHardware" to info.isHardware,
+                                            "codecName" to info.codecName,
+                                        ),
+                                    )
+                                },
                                 onFailure = { e ->
                                     result.error("CODEC_INIT_FAILED", e.message, null)
                                 },
@@ -69,7 +82,8 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "queryPreferredCodec" -> {
-                        result.success(registry.queryPreferredCodec())
+                        val preferHardware = call.argument<Boolean>("preferHardware") ?: true
+                        result.success(registry.queryPreferredCodec(preferHardware))
                     }
                     "setKeepScreenOn" -> {
                         val enable = call.argument<Boolean>("enable") ?: false
@@ -105,6 +119,32 @@ class MainActivity : FlutterActivity() {
                     "release" -> {
                         audio.release()
                         result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SECURE_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "savePassword" -> {
+                        val peerId = call.argument<String>("peerId") ?: ""
+                        val password = call.argument<String>("password") ?: ""
+                        result.success(vault.savePassword(peerId, password))
+                    }
+                    "getPassword" -> {
+                        val peerId = call.argument<String>("peerId") ?: ""
+                        result.success(vault.getPassword(peerId))
+                    }
+                    "deletePassword" -> {
+                        val peerId = call.argument<String>("peerId") ?: ""
+                        result.success(vault.deletePassword(peerId))
+                    }
+                    "listSavedPeerIds" -> {
+                        result.success(vault.listSavedPeerIds())
+                    }
+                    "clearAllPasswords" -> {
+                        result.success(vault.clearAll())
                     }
                     else -> result.notImplemented()
                 }

@@ -50,6 +50,11 @@ pub struct ProtocolConfig {
     pub client_name: String,
     pub preferred_codec: VideoCodec,
     pub max_fps: u32,
+    pub image_quality: u32,
+    pub scene_policy: u32,
+    pub fps_mode: u32,
+    pub max_bitrate_kbps: u32,
+    pub disable_audio: bool,
 }
 
 impl ProtocolConfig {
@@ -69,6 +74,11 @@ impl ProtocolConfig {
             client_name: "SolunarDesk Mobile".to_string(),
             preferred_codec: VideoCodec::H264,
             max_fps: 60,
+            image_quality: 3,
+            scene_policy: 2,
+            fps_mode: 2,
+            max_bitrate_kbps: 25_000,
+            disable_audio: false,
         }
     }
 }
@@ -141,6 +151,8 @@ pub enum KernelCommand {
         custom_fps: Option<u32>,
         disable_audio: Option<bool>,
         scene_policy: Option<u32>,
+        fps_mode: Option<u32>,
+        max_bitrate_kbps: Option<u32>,
     },
     SendClipboard(String),
     RefreshVideo(Option<i32>),

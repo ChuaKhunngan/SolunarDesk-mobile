@@ -313,6 +313,7 @@ pub fn encode_public_key_message(
     env.into_bytes()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn encode_login_request(
     peer_id: &str,
     password_hash: &[u8],
@@ -322,6 +323,11 @@ pub fn encode_login_request(
     version: &str,
     preferred_codec: VideoCodec,
     max_fps: u32,
+    image_quality: u32,
+    scene_policy: u32,
+    fps_mode: u32,
+    max_bitrate_kbps: u32,
+    disable_audio: bool,
 ) -> Vec<u8> {
     let mut dec = WireWriter::new();
     dec.push_u32(1, 1); // ability_vp9
@@ -338,11 +344,28 @@ pub fn encode_login_request(
     dec.push_u32(6, 1); // ability_av1
 
     let mut opt = WireWriter::new();
+    if image_quality > 0 {
+        opt.push_u32(1, image_quality);
+    }
     opt.push_u32(3, 2); // show_remote_cursor = Yes
+    if disable_audio {
+        opt.push_u32(7, 2); // disable_audio = Yes
+    }
     opt.push_bytes(10, &dec.into_bytes());
     if max_fps > 0 {
         opt.push_u32(11, max_fps);
     }
+    if fps_mode > 0 {
+        opt.push_u32(40, fps_mode); // OPTION_FPS_MODE_FIELD (1=VFR, 2=CFR)
+    }
+    if max_bitrate_kbps > 0 {
+        opt.push_u32(41, max_bitrate_kbps); // OPTION_MAX_BITRATE_KBPS_FIELD
+    }
+    if scene_policy > 0 {
+        opt.push_u32(44, scene_policy); // OPTION_SCENE_POLICY_FIELD
+    }
+    opt.push_u32(59, 1); // OPTION_FRAME_PACING_FIELD = OFF (lowest latency on mobile)
+    opt.push_u32(64, 2); // OPTION_ALLOW_8BIT_FALLBACK_FIELD = allow 8-bit NV12 for mobile HW decode
 
     let mut lr = WireWriter::new();
     lr.push_string(1, peer_id);
@@ -462,6 +485,8 @@ pub fn encode_option_message(
     custom_fps: Option<u32>,
     disable_audio: Option<bool>,
     scene_policy: Option<u32>,
+    fps_mode: Option<u32>,
+    max_bitrate_kbps: Option<u32>,
 ) -> Vec<u8> {
     let mut opt = WireWriter::new();
     if let Some(q) = image_quality {
@@ -473,8 +498,16 @@ pub fn encode_option_message(
     if let Some(fps) = custom_fps {
         opt.push_u32(11, fps);
     }
+    if let Some(mode) = fps_mode {
+        opt.push_u32(40, mode);
+    }
+    if let Some(kbps) = max_bitrate_kbps {
+        opt.push_u32(41, kbps);
+    }
     if let Some(scene) = scene_policy {
         opt.push_u32(44, scene);
+        opt.push_u32(59, 1); // mobile: lowest latency (no ClientPhasePacer)
+        opt.push_u32(64, 2); // mobile: allow 8-bit NV12 for HW MediaCodec
     }
     let mut misc = WireWriter::new();
     misc.push_message(7, &opt.into_bytes());
@@ -930,7 +963,7 @@ mod tests {
 
     #[test]
     fn option_message_encodes_misc_wrapper() {
-        let encoded = encode_option_message(Some(4), Some(120), Some(true), Some(4));
+        let encoded = encode_option_message(Some(4), Some(120), Some(true), Some(4), Some(2), Some(50_000));
         assert!(!encoded.is_empty());
         assert_eq!(encoded[0], (19 << 3) | 2);
     }

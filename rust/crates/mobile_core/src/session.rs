@@ -254,10 +254,12 @@ impl ManagedSession {
             3 => VideoCodec::Av1,
             _ => VideoCodec::H264,
         };
-        cfg.max_fps = match spec.scene {
-            ScenePreset::GamingLowLatency => 120,
-            _ => 60,
-        };
+        let profile = spec.scene.profile();
+        cfg.max_fps = profile.custom_fps;
+        cfg.image_quality = profile.image_quality;
+        cfg.scene_policy = spec.scene as u32;
+        cfg.fps_mode = profile.fps_mode;
+        cfg.max_bitrate_kbps = profile.max_bitrate_kbps;
 
         let rt = shared_runtime();
         let handle = {
@@ -432,18 +434,15 @@ impl SessionRegistry {
             guard.scene = preset;
             guard.current_display
         };
-        let (image_quality, custom_fps) = match preset {
-            ScenePreset::OfficeEco => (2, 30),
-            ScenePreset::Balanced => (3, 60),
-            ScenePreset::Editing444 => (4, 60),
-            ScenePreset::GamingLowLatency => (3, 120),
-        };
+        let profile = preset.profile();
         if let Some(tx) = &session.cmd_tx {
             let _ = tx.send(KernelCommand::UpdateOptions {
-                image_quality: Some(image_quality),
-                custom_fps: Some(custom_fps),
+                image_quality: Some(profile.image_quality),
+                custom_fps: Some(profile.custom_fps),
                 disable_audio: None,
                 scene_policy: Some(preset as u32),
+                fps_mode: Some(profile.fps_mode),
+                max_bitrate_kbps: Some(profile.max_bitrate_kbps),
             });
             let _ = tx.send(KernelCommand::RefreshVideo(Some(display)));
         }
@@ -461,6 +460,8 @@ impl SessionRegistry {
                 custom_fps: None,
                 disable_audio: Some(muted),
                 scene_policy: None,
+                fps_mode: None,
+                max_bitrate_kbps: None,
             });
         }
         true
