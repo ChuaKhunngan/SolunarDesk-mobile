@@ -34,6 +34,18 @@ fn shared_runtime() -> &'static Runtime {
     })
 }
 
+/// Queries real-time online peer IDs over Solunar Signal v2 on the shared Tokio runtime.
+pub fn query_online_peers_blocking(signal_server: &str, ids: &[String]) -> Vec<String> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let srv = signal_server.to_string();
+    let list = ids.to_vec();
+    shared_runtime()
+        .block_on(async move { protocol_v06::query_online_peers(&srv, &list).await })
+        .unwrap_or_default()
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionPhase {

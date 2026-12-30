@@ -44,6 +44,7 @@ pub struct EstablishedTransport {
     pub stream: ProtocolTcpStream,
     pub transport: TransportKind,
     pub signed_id_pk: Vec<u8>,
+    pub peer_ed25519_pk: Option<[u8; 32]>,
 }
 
 fn is_direct_host(target: &str) -> bool {
@@ -301,7 +302,7 @@ async fn request_and_open_relay(
     open_relay_data_stream(peer_id, &uuid, relay_server, signal_key).await
 }
 
-/// Establishes the underlying Protocol A TCP stream via Direct IP or Rendezvous/Relay.
+/// Establishes the underlying session TCP stream via Direct IP, Signal v2 (1.0.x), or Legacy Rendezvous (0.6.x).
 pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTransport, SignalError> {
     if is_direct_host(&cfg.target) {
         let addr = ensure_port(&cfg.target, DEFAULT_DIRECT_PORT);
@@ -310,13 +311,52 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
             stream,
             transport: TransportKind::DirectIp,
             signed_id_pk: Vec::new(),
+            peer_ed25519_pk: None,
         });
     }
 
-    let (mut sig_sock, signal_endpoint) = connect_signal_server(&cfg.signal_server).await?;
+    let explicit_v2 = !cfg.signal_server.trim().is_empty()
+        && crate::signal_v2::is_signal_v2_endpoint(&cfg.signal_server);
+    let default_try_v2 = cfg.signal_server.trim().is_empty()
+        || cfg.signal_server.trim() == crate::kernel::DEFAULT_SIGNAL_SERVER;
+    let mut v2_err: Option<SignalError> = None;
+
+    if explicit_v2 || default_try_v2 {
+        let v2_addr = if explicit_v2 {
+            cfg.signal_server.as_str()
+        } else {
+            ""
+        };
+        match crate::signal_v2::try_establish_signal_v2(&cfg.target, v2_addr, cfg.force_relay).await {
+            Ok(Some(est)) => return Ok(est),
+            Ok(None) => {
+                if explicit_v2 {
+                    return Err(SignalError::PeerRejected(
+                        "Remote desktop is offline on Signal v2".to_string(),
+                    ));
+                }
+            }
+            Err(err) => {
+                if explicit_v2 {
+                    return Err(err);
+                }
+                v2_err = Some(err);
+            }
+        }
+    }
+
+    let legacy_server = if cfg.signal_server.trim().is_empty() {
+        crate::kernel::DEFAULT_SIGNAL_SERVER
+    } else {
+        cfg.signal_server.as_str()
+    };
+    let (mut sig_sock, signal_endpoint) = match connect_signal_server(legacy_server).await {
+        Ok(v) => v,
+        Err(legacy_err) => return Err(v2_err.unwrap_or(legacy_err)),
+    };
     let local_punch_addr = sig_sock.local_addr();
 
-    let punch_req = encode_punch_hole_request(&cfg.target, &cfg.signal_key, "0.6.5", cfg.force_relay);
+    let punch_req = encode_punch_hole_request(&cfg.target, &cfg.signal_key, "1.0.0", cfg.force_relay);
 
     for attempt in 1..=3 {
         sig_sock.send_frame(&punch_req).await?;
@@ -331,7 +371,7 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
                     return Err(SignalError::RelayRefused(rr.refuse_reason));
                 }
                 let relay_host = if rr.relay_server.is_empty() {
-                    cfg.signal_server.clone()
+                    legacy_server.to_string()
                 } else {
                     rr.relay_server
                 };
@@ -343,6 +383,7 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
                     stream,
                     transport: TransportKind::Relay,
                     signed_id_pk: rr.signed_id_pk,
+                    peer_ed25519_pk: None,
                 });
             }
             RendezvousInbound::PunchHoleResponse(ph) => {
@@ -362,7 +403,7 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
 
                 let peer_addr = decode_mangled_addr(&ph.socket_addr);
                 let relay_host = if ph.relay_server.is_empty() {
-                    cfg.signal_server.clone()
+                    legacy_server.to_string()
                 } else {
                     ph.relay_server
                 };
@@ -385,6 +426,7 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
                                     stream: direct_stream,
                                     transport: TransportKind::DirectTcp,
                                     signed_id_pk: ph.signed_id_pk,
+                                    peer_ed25519_pk: None,
                                 });
                             }
                         }
@@ -403,11 +445,12 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
                     stream: relay_stream,
                     transport: TransportKind::Relay,
                     signed_id_pk: ph.signed_id_pk,
+                    peer_ed25519_pk: None,
                 });
             }
             _ => {}
         }
     }
 
-    Err(SignalError::Timeout)
+    Err(v2_err.unwrap_or(SignalError::Timeout))
 }

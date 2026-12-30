@@ -30,7 +30,7 @@ pub struct NativeAudioFrame {
 
 #[no_mangle]
 pub extern "C" fn sm_core_version() -> u32 {
-    0x0006_0000 // v0.6.0 (Adaptive HW HEVC negotiation, WakeLock, latest-frame render)
+    0x0007_0000 // v0.7.0 (Signal v2 WSS/TCP, Direct-first race, BYOR Relay v2, Online presence)
 }
 
 /// Opens a viewer session and returns a non-zero session handle (0 on invalid input).
@@ -417,4 +417,56 @@ pub unsafe extern "C" fn sm_session_telemetry(
         }
         None => false,
     }
+}
+
+/// Queries online peer IDs over Signal v2 (`ids_csv_utf8` = comma-separated peer IDs).
+/// Writes comma-separated online IDs (NUL-terminated) into `buf` and returns byte length.
+///
+/// # Safety
+/// `signal_utf8` and `ids_csv_utf8` must be valid NUL-terminated UTF-8 strings (or null for `signal_utf8`).
+/// `buf` must point to at least `buf_len` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sm_query_online_peers(
+    signal_utf8: *const c_char,
+    ids_csv_utf8: *const c_char,
+    buf: *mut u8,
+    buf_len: usize,
+) -> usize {
+    if ids_csv_utf8.is_null() || buf.is_null() || buf_len == 0 {
+        return 0;
+    }
+    let signal = if signal_utf8.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(signal_utf8)
+            .to_str()
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    let Ok(ids_csv) = CStr::from_ptr(ids_csv_utf8).to_str() else {
+        *buf = 0;
+        return 0;
+    };
+    let ids: Vec<String> = ids_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if ids.is_empty() {
+        *buf = 0;
+        return 0;
+    }
+    let onlines = crate::session::query_online_peers_blocking(&signal, &ids);
+    if onlines.is_empty() {
+        *buf = 0;
+        return 0;
+    }
+    let joined = onlines.join(",");
+    let bytes = joined.as_bytes();
+    let copy_len = bytes.len().min(buf_len - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, copy_len);
+    *buf.add(copy_len) = 0;
+    copy_len
 }

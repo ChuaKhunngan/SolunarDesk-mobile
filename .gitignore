@@ -1,5 +1,6 @@
 # Reference desktop source & local private notes (strictly excluded from git)
 SolunarDesk-0.6.5/
+SolunarDesk-1.0.0/
 .local/
 
 # Flutter / Dart

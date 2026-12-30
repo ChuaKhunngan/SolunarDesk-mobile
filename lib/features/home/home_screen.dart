@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -22,12 +24,57 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   bool _directIpOnly = false;
   bool _obscurePassword = true;
   int _listTab = 0; // 0 = Recent, 1 = Favorites
+  Set<String> _onlineIds = const {};
+  bool _presenceChecked = false;
+  bool _refreshingOnline = false;
+  Timer? _onlineTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _refreshOnlineStatus());
+    _onlineTimer = Timer.periodic(
+      const Duration(seconds: 20),
+      (_) => _refreshOnlineStatus(),
+    );
+  }
 
   @override
   void dispose() {
+    _onlineTimer?.cancel();
     _targetController.dispose();
     _passwordController.dispose();
     super.dispose();
+  }
+
+  static bool _isNumericPeerId(String raw) {
+    final cleaned = raw.replaceAll(RegExp(r'\s+'), '');
+    return RegExp(r'^\d{6,12}$').hasMatch(cleaned);
+  }
+
+  Future<void> _refreshOnlineStatus() async {
+    if (_refreshingOnline || !mounted) return;
+    final hosts = ref.read(hostListProvider);
+    final ids = hosts
+        .where((h) => !h.directIpOnly && _isNumericPeerId(h.id))
+        .map((h) => h.id.replaceAll(RegExp(r'\s+'), ''))
+        .toList();
+    if (ids.isEmpty) return;
+    _refreshingOnline = true;
+    try {
+      final signalServer = ref.read(viewerSettingsProvider).signalServer;
+      final online = await MobileCoreBridge.instance.queryOnlinePeers(
+        ids,
+        signalServer: signalServer,
+      );
+      if (!mounted) return;
+      setState(() {
+        _onlineIds = online;
+        _presenceChecked = true;
+      });
+    } finally {
+      _refreshingOnline = false;
+    }
   }
 
   Future<void> _showSceneSheet() async {
@@ -363,10 +410,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       body: GestureDetector(
         behavior: HitTestBehavior.translucent,
         onTap: _dismissKeyboard,
-        child: ListView(
-          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-          padding: const EdgeInsets.fromLTRB(16, 10, 16, 36),
-        children: [
+        child: RefreshIndicator(
+          onRefresh: _refreshOnlineStatus,
+          child: ListView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 36),
+            children: [
           Container(
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(20),
@@ -626,6 +676,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             for (final host in displayed)
               _HostCard(
                 host: host,
+                isOnline: (!host.directIpOnly &&
+                        _isNumericPeerId(host.id) &&
+                        _presenceChecked)
+                    ? _onlineIds.contains(host.id.replaceAll(RegExp(r'\s+'), ''))
+                    : null,
                 onConnect: () => _promptPasswordAndLaunch(host),
                 onToggleFavorite: () =>
                     ref.read(hostListProvider.notifier).toggleFavorite(host.id),
@@ -635,7 +690,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 onRemove: () =>
                     ref.read(hostListProvider.notifier).removeHost(host.id),
               ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -818,9 +874,11 @@ class _HostCard extends StatelessWidget {
     required this.onToggleFavorite,
     required this.onRename,
     required this.onRemove,
+    this.isOnline,
   });
 
   final HostEndpoint host;
+  final bool? isOnline;
   final VoidCallback onConnect;
   final VoidCallback onToggleFavorite;
   final ValueChanged<String> onRename;
@@ -931,19 +989,48 @@ class _HostCard extends StatelessWidget {
           ),
           child: Row(
             children: [
-              Container(
-                width: 42,
-                height: 42,
-                decoration: BoxDecoration(
-                  color: p.primarySoft,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: p.primary.withValues(alpha: 0.25)),
-                ),
-                child: Icon(
-                  _platformIcon(host.platform),
-                  color: p.accent,
-                  size: 21,
-                ),
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Container(
+                    width: 42,
+                    height: 42,
+                    decoration: BoxDecoration(
+                      color: p.primarySoft,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: p.primary.withValues(alpha: 0.25),
+                      ),
+                    ),
+                    child: Icon(
+                      _platformIcon(host.platform),
+                      color: p.accent,
+                      size: 21,
+                    ),
+                  ),
+                  if (isOnline != null)
+                    Positioned(
+                      right: -2,
+                      bottom: -2,
+                      child: Container(
+                        width: 11,
+                        height: 11,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: isOnline! ? p.ok : p.placeholder,
+                          border: Border.all(color: p.surface, width: 1.8),
+                          boxShadow: isOnline!
+                              ? [
+                                  BoxShadow(
+                                    color: p.ok.withValues(alpha: 0.55),
+                                    blurRadius: 5,
+                                  ),
+                                ]
+                              : null,
+                        ),
+                      ),
+                    ),
+                ],
               ),
               const SizedBox(width: 12),
               Expanded(

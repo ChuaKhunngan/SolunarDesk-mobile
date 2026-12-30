@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
@@ -233,6 +234,49 @@ typedef _TelemetryNative = ffi.Bool Function(
   ffi.Pointer<_NativeTelemetry>,
 );
 typedef _TelemetryDart = bool Function(int, ffi.Pointer<_NativeTelemetry>);
+
+typedef _QueryOnlineNative = ffi.Size Function(
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<ffi.Uint8>,
+  ffi.Size,
+);
+typedef _QueryOnlineDart = int Function(
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<ffi.Uint8>,
+  int,
+);
+
+Set<String> _queryOnlinePeersSync((String signalServer, String idsCsv) args) {
+  if (!Platform.isAndroid) return const {};
+  try {
+    final lib = ffi.DynamicLibrary.open('libmobile_core.so');
+    final queryFn = lib.lookupFunction<_QueryOnlineNative, _QueryOnlineDart>(
+      'sm_query_online_peers',
+    );
+    final signalPtr = args.$1.toNativeUtf8();
+    final idsPtr = args.$2.toNativeUtf8();
+    const cap = 8192;
+    final buf = calloc<ffi.Uint8>(cap);
+    try {
+      final len = queryFn(signalPtr, idsPtr, buf, cap);
+      if (len == 0) return const {};
+      final csv = utf8.decode(buf.asTypedList(len), allowMalformed: true);
+      return csv
+          .split(',')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toSet();
+    } finally {
+      malloc.free(signalPtr);
+      malloc.free(idsPtr);
+      calloc.free(buf);
+    }
+  } catch (_) {
+    return const {};
+  }
+}
 
 class MobileCoreBridge {
   MobileCoreBridge._() {
@@ -637,6 +681,20 @@ class MobileCoreBridge {
       bitrateMbps: mbps,
       packetLossPct: 0.0,
     );
+  }
+
+  Future<Set<String>> queryOnlinePeers(
+    List<String> ids, {
+    String signalServer = '',
+  }) async {
+    if (!_nativeReady || ids.isEmpty) return const {};
+    final cleaned = ids
+        .map((id) => id.replaceAll(RegExp(r'\s+'), '').trim())
+        .where((id) => id.isNotEmpty)
+        .toSet();
+    if (cleaned.isEmpty) return const {};
+    final csv = cleaned.join(',');
+    return Isolate.run(() => _queryOnlinePeersSync((signalServer, csv)));
   }
 }
 

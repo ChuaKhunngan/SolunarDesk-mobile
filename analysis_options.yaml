@@ -3,6 +3,7 @@ include: package:flutter_lints/flutter.yaml
 analyzer:
   exclude:
     - SolunarDesk-0.6.5/**
+    - SolunarDesk-1.0.0/**
     - rust/**
     - build/**
     - android/**

@@ -74,31 +74,36 @@ fn decode_signal_root_key(key_b64: &str) -> Result<[u8; 32], ClientError> {
     Ok(arr)
 }
 
-/// Performs the Protocol A peer-authenticated X25519 + XSalsa20-Poly1305 handshake.
+/// Performs the peer-authenticated X25519 + XSalsa20-Poly1305 handshake.
 async fn perform_e2ee_handshake(
     peer_id: &str,
     signed_id_pk: &[u8],
+    preverified_peer_pk: Option<[u8; 32]>,
     signal_key_b64: &str,
     stream: &mut ProtocolTcpStream,
     transport: crate::kernel::TransportKind,
 ) -> Result<bool, ClientError> {
-    if signed_id_pk.is_empty() {
-        // Direct IP or unsigned path: send an empty Message so peer advances to Hash.
-        stream.send_frame(&[]).await?;
-        return Ok(false);
-    }
-
-    let root_pk = decode_signal_root_key(signal_key_b64)?;
-    let id_pk_bytes = open_ed25519_signed(signed_id_pk, &root_pk)?;
-    let id_pk = decode_id_pk_proto(id_pk_bytes).ok_or(ClientError::UnexpectedHandshake)?;
-    if id_pk.id != peer_id || id_pk.pk.len() != 32 {
-        return Err(ClientError::PeerIdMismatch {
-            expected: peer_id.to_string(),
-            actual: id_pk.id,
-        });
-    }
-    let mut peer_ed25519_pk = [0u8; 32];
-    peer_ed25519_pk.copy_from_slice(&id_pk.pk);
+    let peer_ed25519_pk = if let Some(pk) = preverified_peer_pk {
+        pk
+    } else {
+        if signed_id_pk.is_empty() {
+            // Direct IP or unsigned path: send an empty Message so peer advances to Hash.
+            stream.send_frame(&[]).await?;
+            return Ok(false);
+        }
+        let root_pk = decode_signal_root_key(signal_key_b64)?;
+        let id_pk_bytes = open_ed25519_signed(signed_id_pk, &root_pk)?;
+        let id_pk = decode_id_pk_proto(id_pk_bytes).ok_or(ClientError::UnexpectedHandshake)?;
+        if id_pk.id != peer_id || id_pk.pk.len() != 32 {
+            return Err(ClientError::PeerIdMismatch {
+                expected: peer_id.to_string(),
+                actual: id_pk.id,
+            });
+        }
+        let mut pk = [0u8; 32];
+        pk.copy_from_slice(&id_pk.pk);
+        pk
+    };
 
     let first_frame = stream
         .recv_frame_timeout(HANDSHAKE_TIMEOUT)
@@ -197,6 +202,7 @@ async fn run_session_loop(
     let secured = perform_e2ee_handshake(
         &cfg.target,
         &established.signed_id_pk,
+        established.peer_ed25519_pk,
         &cfg.signal_key,
         &mut established.stream,
         established.transport,
@@ -392,7 +398,7 @@ async fn authenticate_session(
                     &cfg.client_id,
                     &cfg.client_name,
                     session_id,
-                    "0.6.5",
+                    "1.0.0",
                     cfg.preferred_codec,
                     cfg.max_fps,
                 );
