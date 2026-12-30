@@ -1,46 +1,107 @@
 package com.solunardesk.solunardesk_mobile
 
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import io.flutter.view.TextureRegistry
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
  * Zero-copy hardware video decoder pipeline for modern Android (API 31+):
  * Encoded H.265 / H.264 / AV1 NAL units -> MediaCodec -> Surface -> FlutterTexture.
+ *
+ * All MediaCodec operations run on a dedicated single-thread worker so the
+ * Android Main Thread (and Flutter UI / Back navigation) can never stall or ANR.
  */
 class VideoDecoderRegistry(private val textureRegistry: TextureRegistry) {
     private val decoders = ConcurrentHashMap<Long, HardwareSurfaceDecoder>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val worker: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "SolunarVideoDecoder").apply { isDaemon = true }
+    }
 
-    fun createSurface(mimeType: String, width: Int, height: Int): Long {
+    fun createSurface(
+        mimeType: String,
+        width: Int,
+        height: Int,
+        onComplete: (Result<Long>) -> Unit,
+    ) {
         val entry = textureRegistry.createSurfaceTexture()
         val textureId = entry.id()
         val decoder = HardwareSurfaceDecoder(entry, mimeType, width, height)
         decoders[textureId] = decoder
-        return textureId
+        worker.execute {
+            try {
+                decoder.initialize()
+                mainHandler.post { onComplete(Result.success(textureId)) }
+            } catch (e: Throwable) {
+                decoders.remove(textureId)
+                decoder.releaseCodecOnly()
+                mainHandler.post {
+                    entry.release()
+                    onComplete(Result.failure(e))
+                }
+            }
+        }
     }
 
-    fun submitAccessUnit(textureId: Long, payload: ByteArray, ptsUs: Long, isKeyFrame: Boolean): Boolean {
-        val decoder = decoders[textureId] ?: return false
-        return decoder.submitFrame(payload, ptsUs, isKeyFrame)
+    fun submitAccessUnit(
+        textureId: Long,
+        payload: ByteArray,
+        ptsUs: Long,
+        isKeyFrame: Boolean,
+        onComplete: (Boolean) -> Unit,
+    ) {
+        val decoder = decoders[textureId]
+        if (decoder == null) {
+            onComplete(false)
+            return
+        }
+        worker.execute {
+            val ok = decoder.submitFrame(payload, ptsUs, isKeyFrame)
+            mainHandler.post { onComplete(ok) }
+        }
     }
 
     fun resize(textureId: Long, width: Int, height: Int): Boolean {
         val decoder = decoders[textureId] ?: return false
-        decoder.resize(width, height)
+        worker.execute { decoder.resize(width, height) }
         return true
     }
 
-    fun release(textureId: Long) {
-        decoders.remove(textureId)?.release()
+    fun release(textureId: Long, onComplete: (() -> Unit)? = null) {
+        val decoder = decoders.remove(textureId)
+        if (decoder == null) {
+            onComplete?.invoke()
+            return
+        }
+        worker.execute {
+            decoder.releaseCodecOnly()
+            mainHandler.post {
+                decoder.releaseTexture()
+                onComplete?.invoke()
+            }
+        }
     }
 
     fun releaseAll() {
-        decoders.values.forEach { it.release() }
+        val snapshot = decoders.values.toList()
         decoders.clear()
+        worker.execute {
+            snapshot.forEach { it.releaseCodecOnly() }
+            mainHandler.post {
+                snapshot.forEach { it.releaseTexture() }
+            }
+        }
+        worker.shutdown()
     }
 }
 
@@ -48,11 +109,46 @@ private class HardwareSurfaceDecoder(
     private val textureEntry: TextureRegistry.SurfaceTextureEntry,
     private val mimeType: String,
     width: Int,
-    height: Int
+    height: Int,
 ) {
     companion object {
         private const val TAG = "SolunarVideo"
         private const val MAX_INPUT_BYTES = 4 * 1024 * 1024
+
+        private fun isEmulator(): Boolean {
+            val hw = Build.HARDWARE.lowercase()
+            val fp = Build.FINGERPRINT.lowercase()
+            val model = Build.MODEL.lowercase()
+            val product = Build.PRODUCT.lowercase()
+            return hw.contains("ranchu") ||
+                hw.contains("goldfish") ||
+                fp.contains("generic") ||
+                fp.contains("emulator") ||
+                model.contains("emulator") ||
+                model.contains("sdk_gphone") ||
+                product.contains("sdk_gphone") ||
+                product.contains("emulator")
+        }
+
+        private fun createCodecForMime(mimeType: String): MediaCodec {
+            if (isEmulator()) {
+                try {
+                    val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                    val swCodec = infos.firstOrNull { info ->
+                        !info.isEncoder &&
+                            info.name.startsWith("c2.android.", ignoreCase = true) &&
+                            info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
+                    }
+                    if (swCodec != null) {
+                        Log.i(TAG, "Emulator detected; selecting software codec ${swCodec.name}")
+                        return MediaCodec.createByCodecName(swCodec.name)
+                    }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Software codec lookup failed: ${e.message}")
+                }
+            }
+            return MediaCodec.createDecoderByType(mimeType)
+        }
     }
 
     private var codec: MediaCodec? = null
@@ -63,15 +159,17 @@ private class HardwareSurfaceDecoder(
     private var renderedFrames: Long = 0L
     private var loggedFirstKeyFrame: Boolean = false
     private var lastKeyFramePayload: ByteArray? = null
+    private var released: Boolean = false
     private val bufferInfo = MediaCodec.BufferInfo()
 
-    init {
+    fun initialize() {
         configure(currentWidth, currentHeight)
     }
 
     @Synchronized
     private fun configure(width: Int, height: Int) {
-        releaseCodecOnly()
+        if (released) return
+        releaseCodecOnlyInternal()
         currentWidth = width.coerceAtLeast(320)
         currentHeight = height.coerceAtLeast(240)
         awaitingKeyFrame = true
@@ -80,9 +178,6 @@ private class HardwareSurfaceDecoder(
         val surface = Surface(textureEntry.surfaceTexture())
         outputSurface = surface
 
-        // Try low-latency configuration first; if a software/vendor codec rejects
-        // 4K+ or low-latency keys, fall back to a safe 1920x1080 adaptive setup
-        // (MediaCodec dynamically adapts to the in-band SPS/VPS dimensions).
         val attempts = listOf(
             Triple(currentWidth, currentHeight, true),
             Triple(1920, 1080, false),
@@ -97,7 +192,7 @@ private class HardwareSurfaceDecoder(
                         setInteger(MediaFormat.KEY_PRIORITY, 0)
                     }
                 }
-                candidate = MediaCodec.createDecoderByType(mimeType)
+                candidate = createCodecForMime(mimeType)
                 candidate.configure(format, surface, null, 0)
                 candidate.start()
                 codec = candidate
@@ -124,13 +219,11 @@ private class HardwareSurfaceDecoder(
     fun resize(width: Int, height: Int) {
         currentWidth = width.coerceAtLeast(320)
         currentHeight = height.coerceAtLeast(240)
-        // Do NOT touch SurfaceTexture.setDefaultBufferSize() or tear down MediaCodec
-        // while MediaCodec owns the Surface producer; MediaCodec automatically updates
-        // Surface buffer dimensions from the in-band SPS/VPS headers.
     }
 
     @Synchronized
     fun submitFrame(payload: ByteArray, ptsUs: Long, isKeyFrame: Boolean): Boolean {
+        if (released) return false
         if (isKeyFrame) {
             lastKeyFramePayload = payload.copyOf()
             if (!loggedFirstKeyFrame) {
@@ -218,8 +311,7 @@ private class HardwareSurfaceDecoder(
         }
     }
 
-    @Synchronized
-    private fun releaseCodecOnly() {
+    private fun releaseCodecOnlyInternal() {
         try {
             codec?.stop()
         } catch (_: Throwable) {
@@ -234,8 +326,15 @@ private class HardwareSurfaceDecoder(
     }
 
     @Synchronized
-    fun release() {
-        releaseCodecOnly()
-        textureEntry.release()
+    fun releaseCodecOnly() {
+        released = true
+        releaseCodecOnlyInternal()
+    }
+
+    fun releaseTexture() {
+        try {
+            textureEntry.release()
+        } catch (_: Throwable) {
+        }
     }
 }

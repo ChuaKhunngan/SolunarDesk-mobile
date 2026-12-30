@@ -34,11 +34,13 @@ class MainActivity : FlutterActivity() {
                         val mime = call.argument<String>("mimeType") ?: "video/hevc"
                         val width = call.argument<Int>("width") ?: 1920
                         val height = call.argument<Int>("height") ?: 1080
-                        try {
-                            val id = registry.createSurface(mime, width, height)
-                            result.success(id)
-                        } catch (e: Throwable) {
-                            result.error("CODEC_INIT_FAILED", e.message, null)
+                        registry.createSurface(mime, width, height) { outcome ->
+                            outcome.fold(
+                                onSuccess = { id -> result.success(id) },
+                                onFailure = { e ->
+                                    result.error("CODEC_INIT_FAILED", e.message, null)
+                                },
+                            )
                         }
                     }
                     "submitFrame" -> {
@@ -49,7 +51,9 @@ class MainActivity : FlutterActivity() {
                         if (data == null || textureId < 0L) {
                             result.success(false)
                         } else {
-                            result.success(registry.submitAccessUnit(textureId, data, ptsUs, isKey))
+                            registry.submitAccessUnit(textureId, data, ptsUs, isKey) { ok ->
+                                result.success(ok)
+                            }
                         }
                     }
                     "resizeSurface" -> {
@@ -60,8 +64,9 @@ class MainActivity : FlutterActivity() {
                     }
                     "releaseSurface" -> {
                         val textureId = (call.argument<Number>("textureId"))?.toLong() ?: -1L
-                        registry.release(textureId)
-                        result.success(true)
+                        registry.release(textureId) {
+                            result.success(true)
+                        }
                     }
                     else -> result.notImplemented()
                 }
