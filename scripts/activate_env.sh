@@ -22,8 +22,10 @@ fi
 
 export ANDROID_HOME="$SOLUNAR_MOBILE_ENV/android-sdk"
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
+export ANDROID_USER_HOME="$SOLUNAR_MOBILE_ENV/android-user"
 export ANDROID_AVD_HOME="$SOLUNAR_MOBILE_ENV/avd"
 export GRADLE_USER_HOME="$SOLUNAR_MOBILE_ENV/gradle-home"
+mkdir -p "$ANDROID_USER_HOME"
 
 if [ -d "$ANDROID_HOME/ndk" ]; then
   _latest_ndk="$(ls -1 "$ANDROID_HOME/ndk" 2>/dev/null | sort -V | tail -n 1)"
