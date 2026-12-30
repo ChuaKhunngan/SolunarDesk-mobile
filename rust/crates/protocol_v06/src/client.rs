@@ -7,9 +7,10 @@ use crate::kernel::{
 };
 use crate::signal::establish_transport;
 use crate::wire::{
-    decode_id_pk_proto, decode_session_message, encode_gamepad_payload, encode_key_event,
-    encode_login_request, encode_mouse_event, encode_public_key_message, encode_refresh_video,
-    encode_switch_display, encode_test_delay_message, LoginResultMsg, SessionInbound,
+    decode_id_pk_proto, decode_session_message, encode_clipboard_text, encode_gamepad_payload,
+    encode_key_event, encode_login_request, encode_mouse_event, encode_option_message,
+    encode_public_key_message, encode_refresh_video, encode_switch_display,
+    encode_test_delay_message, LoginResultMsg, SessionInbound,
 };
 use base64::Engine;
 use crypto_box::aead::Aead;
@@ -256,6 +257,24 @@ async fn run_session_loop(
                             let bytes = encode_gamepad_payload(&payload);
                             writer.send_frame(&bytes).await
                         }
+                        KernelCommand::UpdateOptions {
+                            image_quality,
+                            custom_fps,
+                            disable_audio,
+                            scene_policy,
+                        } => {
+                            let bytes = encode_option_message(
+                                image_quality,
+                                custom_fps,
+                                disable_audio,
+                                scene_policy,
+                            );
+                            writer.send_frame(&bytes).await
+                        }
+                        KernelCommand::SendClipboard(text) => {
+                            let bytes = encode_clipboard_text(&text);
+                            writer.send_frame(&bytes).await
+                        }
                         KernelCommand::RefreshVideo(display) => {
                             let bytes = encode_refresh_video(display);
                             writer.send_frame(&bytes).await
@@ -318,6 +337,9 @@ async fn run_session_loop(
                 }
                 SessionInbound::AudioFrame(data) => {
                     let _ = evt_tx.send(KernelEvent::AudioFrame(data));
+                }
+                SessionInbound::Clipboard(text) => {
+                    let _ = evt_tx.send(KernelEvent::Clipboard(text));
                 }
                 SessionInbound::TestDelay(td) => {
                     if !td.from_client {

@@ -103,6 +103,7 @@ struct LiveSessionState {
     remote_hostname: String,
     remote_platform: String,
     last_error: String,
+    pending_clipboard: Option<String>,
     video_queue: VecDeque<EncodedFrame>,
     audio_sample_rate: u32,
     audio_channels: u32,
@@ -136,6 +137,7 @@ impl LiveSessionState {
             remote_hostname: String::new(),
             remote_platform: String::new(),
             last_error: String::new(),
+            pending_clipboard: None,
             video_queue: VecDeque::with_capacity(MAX_VIDEO_QUEUE_FRAMES),
             audio_sample_rate: 48_000,
             audio_channels: 2,
@@ -169,7 +171,10 @@ impl LiveSessionState {
             self.window_bytes = 0;
         }
 
-        if self.video_queue.len() >= MAX_VIDEO_QUEUE_FRAMES {
+        if frame.keyframe && !self.video_queue.is_empty() {
+            // Fresh IDR keyframe supersedes any queued stale frames for minimal latency.
+            self.video_queue.clear();
+        } else if self.video_queue.len() >= MAX_VIDEO_QUEUE_FRAMES {
             // Drop oldest non-keyframe first to preserve decode continuity under backpressure.
             if let Some(pos) = self.video_queue.iter().position(|f| !f.keyframe) {
                 self.video_queue.remove(pos);
@@ -294,6 +299,11 @@ impl ManagedSession {
                     KernelEvent::AudioFrame(data) => {
                         guard.push_audio_frame(data);
                     }
+                    KernelEvent::Clipboard(text) => {
+                        if !text.is_empty() {
+                            guard.pending_clipboard = Some(text);
+                        }
+                    }
                     KernelEvent::DelayTelemetry { rtt_ms } => {
                         guard.rtt_ms = rtt_ms as f32;
                     }
@@ -396,13 +406,67 @@ impl SessionRegistry {
 
     pub fn set_scene(&self, id: u64, preset: ScenePreset) -> bool {
         let map = self.sessions.lock().expect("session registry poisoned");
-        if let Some(session) = map.get(&id) {
+        let Some(session) = map.get(&id) else {
+            return false;
+        };
+        let display = {
             let mut guard = session.state.lock().expect("session state poisoned");
             guard.scene = preset;
-            true
-        } else {
-            false
+            guard.current_display
+        };
+        let (image_quality, custom_fps) = match preset {
+            ScenePreset::OfficeEco => (2, 30),
+            ScenePreset::Balanced => (3, 60),
+            ScenePreset::Editing444 => (4, 60),
+            ScenePreset::GamingLowLatency => (3, 120),
+        };
+        if let Some(tx) = &session.cmd_tx {
+            let _ = tx.send(KernelCommand::UpdateOptions {
+                image_quality: Some(image_quality),
+                custom_fps: Some(custom_fps),
+                disable_audio: None,
+                scene_policy: Some(preset as u32),
+            });
+            let _ = tx.send(KernelCommand::RefreshVideo(Some(display)));
         }
+        true
+    }
+
+    pub fn set_audio_muted(&self, id: u64, muted: bool) -> bool {
+        let map = self.sessions.lock().expect("session registry poisoned");
+        let Some(session) = map.get(&id) else {
+            return false;
+        };
+        if let Some(tx) = &session.cmd_tx {
+            let _ = tx.send(KernelCommand::UpdateOptions {
+                image_quality: None,
+                custom_fps: None,
+                disable_audio: Some(muted),
+                scene_policy: None,
+            });
+        }
+        true
+    }
+
+    pub fn send_clipboard(&self, id: u64, text: &str) -> bool {
+        if text.is_empty() || text.len() > 262_144 {
+            return false;
+        }
+        let map = self.sessions.lock().expect("session registry poisoned");
+        let Some(session) = map.get(&id) else {
+            return false;
+        };
+        if let Some(tx) = &session.cmd_tx {
+            let _ = tx.send(KernelCommand::SendClipboard(text.to_owned()));
+        }
+        true
+    }
+
+    pub fn poll_clipboard(&self, id: u64) -> Option<String> {
+        let map = self.sessions.lock().expect("session registry poisoned");
+        let session = map.get(&id)?;
+        let mut guard = session.state.lock().ok()?;
+        guard.pending_clipboard.take()
     }
 
     pub fn switch_display(&self, id: u64, display_idx: i32) -> bool {

@@ -126,6 +126,9 @@ typedef _CloseDart = bool Function(int);
 typedef _SetSceneNative = ffi.Bool Function(ffi.Uint64, ffi.Uint8);
 typedef _SetSceneDart = bool Function(int, int);
 
+typedef _SetMutedNative = ffi.Bool Function(ffi.Uint64, ffi.Bool);
+typedef _SetMutedDart = bool Function(int, bool);
+
 typedef _SwitchDisplayNative = ffi.Bool Function(ffi.Uint64, ffi.Int32);
 typedef _SwitchDisplayDart = bool Function(int, int);
 
@@ -225,16 +228,19 @@ class MobileCoreBridge {
   _OpenDart? _open;
   _CloseDart? _close;
   _SetSceneDart? _setScene;
+  _SetMutedDart? _setAudioMuted;
   _SwitchDisplayDart? _switchDisplay;
   _RefreshVideoDart? _refreshVideo;
   _SendPointerDart? _sendPointer;
   _SendKeyDart? _sendKey;
   _SendTextDart? _sendText;
+  _SendTextDart? _sendClipboard;
   _SendGamepadDart? _sendGamepad;
   _PollVideoDart? _pollVideo;
   _FreeVideoDart? _freeVideo;
   _PollAudioDart? _pollAudio;
   _FreeAudioDart? _freeAudio;
+  _ReadStringBufDart? _pollClipboard;
   _ReadStringBufDart? _peerMeta;
   _ReadStringBufDart? _lastError;
   _TelemetryDart? _telemetry;
@@ -257,6 +263,9 @@ class MobileCoreBridge {
       _setScene = lib.lookupFunction<_SetSceneNative, _SetSceneDart>(
         'sm_session_set_scene',
       );
+      _setAudioMuted = lib.lookupFunction<_SetMutedNative, _SetMutedDart>(
+        'sm_session_set_audio_muted',
+      );
       _switchDisplay =
           lib.lookupFunction<_SwitchDisplayNative, _SwitchDisplayDart>(
         'sm_session_switch_display',
@@ -274,6 +283,9 @@ class MobileCoreBridge {
       _sendText = lib.lookupFunction<_SendTextNative, _SendTextDart>(
         'sm_session_send_text',
       );
+      _sendClipboard = lib.lookupFunction<_SendTextNative, _SendTextDart>(
+        'sm_session_send_clipboard',
+      );
       _sendGamepad = lib.lookupFunction<_SendGamepadNative, _SendGamepadDart>(
         'sm_session_send_gamepad',
       );
@@ -288,6 +300,10 @@ class MobileCoreBridge {
       );
       _freeAudio = lib.lookupFunction<_FreeAudioNative, _FreeAudioDart>(
         'sm_audio_frame_free',
+      );
+      _pollClipboard =
+          lib.lookupFunction<_ReadStringBufNative, _ReadStringBufDart>(
+        'sm_session_poll_clipboard',
       );
       _peerMeta = lib.lookupFunction<_ReadStringBufNative, _ReadStringBufDart>(
         'sm_session_peer_meta',
@@ -351,6 +367,35 @@ class MobileCoreBridge {
       return;
     }
     _mockSessions[handle]?.scene = scene;
+  }
+
+  void setAudioMuted(int handle, bool muted) {
+    if (_nativeReady && _setAudioMuted != null) {
+      _setAudioMuted!(handle, muted);
+    }
+  }
+
+  void sendClipboard(int handle, String text) {
+    if (text.isEmpty || !_nativeReady || _sendClipboard == null) return;
+    final ptr = text.toNativeUtf8();
+    try {
+      _sendClipboard!(handle, ptr);
+    } finally {
+      malloc.free(ptr);
+    }
+  }
+
+  String? pollClipboard(int handle) {
+    if (!_nativeReady || _pollClipboard == null) return null;
+    const cap = 65536;
+    final buf = calloc<ffi.Uint8>(cap);
+    try {
+      final len = _pollClipboard!(handle, buf, cap);
+      if (len == 0) return null;
+      return utf8.decode(buf.asTypedList(len), allowMalformed: true);
+    } finally {
+      calloc.free(buf);
+    }
   }
 
   void switchDisplay(int handle, int displayIdx) {

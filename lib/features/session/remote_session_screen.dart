@@ -35,7 +35,8 @@ class RemoteSessionScreen extends ConsumerStatefulWidget {
       _RemoteSessionScreenState();
 }
 
-class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
+class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
+    with WidgetsBindingObserver {
   late int _sessionHandle;
   late ScenePolicy _scene;
   late TouchInputMode _touchMode;
@@ -53,6 +54,13 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   DateTime? _lastBackPress;
   bool _showBackToast = false;
   Timer? _backToastTimer;
+
+  String _lastSyncedClipboard = '';
+  String? _statusToastText;
+  Timer? _statusToastTimer;
+
+  int _autoReconnectAttempts = 0;
+  Timer? _autoReconnectTimer;
 
   int? _textureId;
   String _surfaceMimeType = 'video/avc';
@@ -72,6 +80,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     FocusManager.instance.primaryFocus?.unfocus();
     SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
@@ -112,8 +121,13 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
     );
   }
 
-  void _reconnect() {
-    HapticFeedback.mediumImpact();
+  void _reconnect({bool manual = true}) {
+    _autoReconnectTimer?.cancel();
+    _autoReconnectTimer = null;
+    if (manual) {
+      _autoReconnectAttempts = 0;
+      HapticFeedback.mediumImpact();
+    }
     MobileCoreBridge.instance.closeSession(_sessionHandle);
     setState(() {
       _receivedVideo = false;
@@ -121,6 +135,39 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
     });
     _openNativeSession();
     _pollTelemetry();
+  }
+
+  void _showTransientToast(String text) {
+    if (!mounted) return;
+    setState(() => _statusToastText = text);
+    _statusToastTimer?.cancel();
+    _statusToastTimer = Timer(const Duration(milliseconds: 1800), () {
+      if (mounted) setState(() => _statusToastText = null);
+    });
+  }
+
+  bool _isAuthRejection(String err) {
+    final lower = err.toLowerCase();
+    return lower.contains('password') ||
+        lower.contains('rejected') ||
+        lower.contains('denied') ||
+        lower.contains('not exist');
+  }
+
+  Future<void> _pushLocalClipboardIfChanged() async {
+    if (_telemetry?.phase != 3) return;
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text == null || text.isEmpty || text == _lastSyncedClipboard) return;
+    _lastSyncedClipboard = text;
+    MobileCoreBridge.instance.sendClipboard(_sessionHandle, text);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _pushLocalClipboardIfChanged();
+    }
   }
 
   void _applyOrientation({required bool landscape}) {
@@ -219,7 +266,10 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _backToastTimer?.cancel();
+    _statusToastTimer?.cancel();
+    _autoReconnectTimer?.cancel();
     FocusManager.instance.primaryFocus?.unfocus();
     SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -250,6 +300,34 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
       );
     }
 
+    if (snap.phase == 3) {
+      if (_autoReconnectAttempts != 0 || _autoReconnectTimer != null) {
+        _autoReconnectAttempts = 0;
+        _autoReconnectTimer?.cancel();
+        _autoReconnectTimer = null;
+      }
+      final remoteClip = MobileCoreBridge.instance.pollClipboard(_sessionHandle);
+      if (remoteClip != null &&
+          remoteClip.isNotEmpty &&
+          remoteClip != _lastSyncedClipboard) {
+        _lastSyncedClipboard = remoteClip;
+        Clipboard.setData(ClipboardData(text: remoteClip));
+        _showTransientToast('已同步远程剪贴板');
+      }
+    } else if (snap.phase == 5 &&
+        _receivedVideo &&
+        !_isAuthRejection(snap.lastError) &&
+        _autoReconnectTimer == null &&
+        _autoReconnectAttempts < 3) {
+      final delaySec = 2 << _autoReconnectAttempts;
+      _autoReconnectAttempts++;
+      _showTransientToast('连接波动，${delaySec}s 后自动重连 ($_autoReconnectAttempts/3)');
+      _autoReconnectTimer = Timer(Duration(seconds: delaySec), () {
+        _autoReconnectTimer = null;
+        if (mounted) _reconnect(manual: false);
+      });
+    }
+
     if (!_peerMetaSynced && snap.phase == 3) {
       final meta = MobileCoreBridge.instance.readPeerMeta(_sessionHandle);
       if (meta != null) {
@@ -261,6 +339,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
               platform: meta.$2,
             );
       }
+      _pushLocalClipboardIfChanged();
     }
 
     if (_textureId != null &&
@@ -298,6 +377,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
     final next = !_muted;
     setState(() => _muted = next);
     AudioPlayerBridge.setMuted(next);
+    MobileCoreBridge.instance.setAudioMuted(_sessionHandle, next);
   }
 
   void _togglePcKeyboard() {
@@ -844,7 +924,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
             onDisconnect: () => Navigator.of(context).pop(),
           ),
 
-          if (_showBackToast)
+          if (_showBackToast || _statusToastText != null)
             Positioned(
               left: 0,
               right: 0,
@@ -871,7 +951,9 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
                             ),
                           ),
                           child: Text(
-                            s.t('back_again_disconnect'),
+                            _showBackToast
+                                ? s.t('back_again_disconnect')
+                                : (_statusToastText ?? ''),
                             style: const TextStyle(
                               color: Color(0xFFF3F6FC),
                               fontSize: 12,

@@ -292,6 +292,7 @@ pub enum SessionInbound {
     VideoFrames(Vec<EncodedFrame>),
     AudioFormat { sample_rate: u32, channels: u32 },
     AudioFrame(Vec<u8>),
+    Clipboard(String),
     TestDelay(TestDelayMsg),
     CloseReason(String),
     Ignored,
@@ -456,6 +457,42 @@ pub fn encode_gamepad_payload(payload: &[u8; 16]) -> Vec<u8> {
     env.into_bytes()
 }
 
+pub fn encode_option_message(
+    image_quality: Option<u32>,
+    custom_fps: Option<u32>,
+    disable_audio: Option<bool>,
+    scene_policy: Option<u32>,
+) -> Vec<u8> {
+    let mut opt = WireWriter::new();
+    if let Some(q) = image_quality {
+        opt.push_u32(1, q);
+    }
+    if let Some(mute) = disable_audio {
+        opt.push_u32(7, if mute { 2 } else { 1 });
+    }
+    if let Some(fps) = custom_fps {
+        opt.push_u32(11, fps);
+    }
+    if let Some(scene) = scene_policy {
+        opt.push_u32(44, scene);
+    }
+    let mut misc = WireWriter::new();
+    misc.push_message(7, &opt.into_bytes());
+
+    let mut env = WireWriter::new();
+    env.push_message(19, &misc.into_bytes());
+    env.into_bytes()
+}
+
+pub fn encode_clipboard_text(text: &str) -> Vec<u8> {
+    let mut cb = WireWriter::new();
+    cb.push_bytes(2, text.as_bytes());
+
+    let mut env = WireWriter::new();
+    env.push_message(16, &cb.into_bytes());
+    env.into_bytes()
+}
+
 pub fn decode_session_message(
     bytes: &[u8],
     transport: TransportKind,
@@ -504,10 +541,33 @@ pub fn decode_session_message(
                 }
                 return Some(SessionInbound::AudioFrame(Vec::new()));
             }
+            (16, WIRE_LEN) => {
+                let raw = r.read_bytes()?;
+                if let Some(text) = decode_clipboard(raw) {
+                    return Some(SessionInbound::Clipboard(text));
+                }
+                return Some(SessionInbound::Ignored);
+            }
             (19, WIRE_LEN) => {
                 let raw = r.read_bytes()?;
                 if let Some(m) = decode_misc(raw) {
                     return Some(m);
+                }
+                return Some(SessionInbound::Ignored);
+            }
+            (28, WIRE_LEN) => {
+                let raw = r.read_bytes()?;
+                let mut mr = WireReader::new(raw);
+                while let Some((mf, mwt)) = mr.read_tag() {
+                    if mf == 1 && mwt == WIRE_LEN {
+                        if let Some(item) = mr.read_bytes() {
+                            if let Some(text) = decode_clipboard(item) {
+                                return Some(SessionInbound::Clipboard(text));
+                            }
+                        }
+                    } else if mr.skip_field(mwt).is_none() {
+                        break;
+                    }
                 }
                 return Some(SessionInbound::Ignored);
             }
@@ -860,4 +920,45 @@ mod tests {
         let decoded = decode_session_message(&encoded, TransportKind::Relay, true);
         assert!(matches!(decoded, Some(SessionInbound::TestDelay(_))));
     }
+
+    #[test]
+    fn clipboard_text_roundtrips() {
+        let encoded = encode_clipboard_text("hello solunar 中文");
+        let decoded = decode_session_message(&encoded, TransportKind::DirectIp, false);
+        assert!(matches!(decoded, Some(SessionInbound::Clipboard(ref s)) if s == "hello solunar 中文"));
+    }
+
+    #[test]
+    fn option_message_encodes_misc_wrapper() {
+        let encoded = encode_option_message(Some(4), Some(120), Some(true), Some(4));
+        assert!(!encoded.is_empty());
+        assert_eq!(encoded[0], (19 << 3) | 2);
+    }
+}
+
+fn decode_clipboard(bytes: &[u8]) -> Option<String> {
+    let mut r = WireReader::new(bytes);
+    let mut compress = false;
+    let mut format: u32 = 0;
+    let mut content: Option<&[u8]> = None;
+    while let Some((f, wt)) = r.read_tag() {
+        match (f, wt) {
+            (1, WIRE_VARINT) => compress = r.read_varint()? != 0,
+            (2, WIRE_LEN) => content = Some(r.read_bytes()?),
+            (5, WIRE_VARINT) => format = r.read_varint()? as u32,
+            _ => {
+                if r.skip_field(wt).is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    if compress || format != 0 {
+        return None;
+    }
+    let raw = content?;
+    if raw.is_empty() {
+        return None;
+    }
+    std::str::from_utf8(raw).ok().map(|s| s.to_owned())
 }

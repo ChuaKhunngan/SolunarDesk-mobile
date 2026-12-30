@@ -30,7 +30,7 @@ pub struct NativeAudioFrame {
 
 #[no_mangle]
 pub extern "C" fn sm_core_version() -> u32 {
-    0x0002_0200 // v0.2.2 (Protocol A kernelized + Opus audio + IME text)
+    0x0005_0000 // v0.5.0 (Live OptionMessage, bidirectional clipboard, IDR catch-up)
 }
 
 /// Opens a viewer session and returns a non-zero session handle (0 on invalid input).
@@ -90,6 +90,53 @@ pub extern "C" fn sm_session_set_scene(handle: u64, scene_wire: u8) -> bool {
         return false;
     };
     SessionRegistry::global().set_scene(handle, preset)
+}
+
+#[no_mangle]
+pub extern "C" fn sm_session_set_audio_muted(handle: u64, muted: bool) -> bool {
+    SessionRegistry::global().set_audio_muted(handle, muted)
+}
+
+/// Sends UTF-8 clipboard text to the remote host.
+///
+/// # Safety
+/// `text_utf8` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn sm_session_send_clipboard(
+    handle: u64,
+    text_utf8: *const c_char,
+) -> bool {
+    if text_utf8.is_null() {
+        return false;
+    }
+    let Ok(text) = CStr::from_ptr(text_utf8).to_str() else {
+        return false;
+    };
+    SessionRegistry::global().send_clipboard(handle, text)
+}
+
+/// Pops the latest remote clipboard UTF-8 text into `buf` (NUL-terminated) and returns byte length.
+///
+/// # Safety
+/// `buf` must point to at least `buf_len` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sm_session_poll_clipboard(
+    handle: u64,
+    buf: *mut u8,
+    buf_len: usize,
+) -> usize {
+    if buf.is_null() || buf_len == 0 {
+        return 0;
+    }
+    let Some(text) = SessionRegistry::global().poll_clipboard(handle) else {
+        *buf = 0;
+        return 0;
+    };
+    let bytes = text.as_bytes();
+    let copy_len = bytes.len().min(buf_len - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, copy_len);
+    *buf.add(copy_len) = 0;
+    copy_len
 }
 
 #[no_mangle]

@@ -115,7 +115,7 @@ async fn main() {
                         eprintln!("[probe] ERROR: {err}");
                         std::process::exit(1);
                     }
-                    KernelEvent::AudioFrame(_) => {}
+                    KernelEvent::AudioFrame(_) | KernelEvent::Clipboard(_) => {}
                 }
             }
         }
