@@ -121,6 +121,56 @@ pub extern "C" fn sm_session_set_audio_muted(handle: u64, muted: bool) -> bool {
     SessionRegistry::global().set_audio_muted(handle, muted)
 }
 
+#[no_mangle]
+pub extern "C" fn sm_session_set_privacy_mode(handle: u64, on: bool) -> bool {
+    SessionRegistry::global().set_privacy_mode(handle, on)
+}
+
+#[no_mangle]
+pub extern "C" fn sm_session_set_lock_after_end(handle: u64, enabled: bool) -> bool {
+    SessionRegistry::global().set_lock_after_end(handle, enabled)
+}
+
+#[no_mangle]
+pub extern "C" fn sm_session_set_block_input(handle: u64, enabled: bool) -> bool {
+    SessionRegistry::global().set_block_input(handle, enabled)
+}
+
+#[no_mangle]
+pub extern "C" fn sm_session_set_mute_remote_speakers(handle: u64, muted: bool) -> bool {
+    SessionRegistry::global().set_mute_remote_speakers(handle, muted)
+}
+
+#[no_mangle]
+pub extern "C" fn sm_session_restart_remote(handle: u64) -> bool {
+    SessionRegistry::global().restart_remote_device(handle)
+}
+
+/// Pops the latest remote status notice code (e.g. `"prv_on"`, `"prv_off_peer"`, `"blk_failed"`)
+/// into `buf` (NUL-terminated) and returns byte length.
+///
+/// # Safety
+/// `buf` must point to at least `buf_len` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sm_session_poll_notice(
+    handle: u64,
+    buf: *mut u8,
+    buf_len: usize,
+) -> usize {
+    if buf.is_null() || buf_len == 0 {
+        return 0;
+    }
+    let Some(notice) = SessionRegistry::global().poll_notice(handle) else {
+        *buf = 0;
+        return 0;
+    };
+    let bytes = notice.as_bytes();
+    let copy_len = bytes.len().min(buf_len - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, copy_len);
+    *buf.add(copy_len) = 0;
+    copy_len
+}
+
 /// Sends UTF-8 clipboard text to the remote host.
 ///
 /// # Safety

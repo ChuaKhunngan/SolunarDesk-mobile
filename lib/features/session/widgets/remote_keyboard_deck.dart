@@ -178,7 +178,7 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck>
       widget.onKeyEvent(keyCode: 0x10, pressed: false);
     }
     if (_meta != _ModLatch.off) {
-      widget.onKeyEvent(keyCode: 0x5B, pressed: false);
+      widget.onKeyEvent(keyCode: 0xE05B, pressed: false);
     }
   }
 
@@ -216,7 +216,7 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck>
     }
     if (_meta == _ModLatch.oneshot) {
       _meta = _ModLatch.off;
-      widget.onKeyEvent(keyCode: 0x5B, pressed: false);
+      widget.onKeyEvent(keyCode: 0xE05B, pressed: false);
       changed = true;
     }
     if (changed && mounted) setState(() {});
@@ -437,7 +437,7 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck>
                   _fnPill('⌘S', () => _tapKey(0x73, overrideMods: primaryMod)),
                   _fnPill('⌘␣', () => _tapKey(0x20, overrideMods: 8)),
                   _fnPill('⌘⇥', () => _tapKey(0x09, overrideMods: 8)),
-                  _fnPill('⌃↑', () => _tapKey(0x26, overrideMods: 1)),
+                  _fnPill('⌃↑', () => _tapKey(0xE026, overrideMods: 1)),
                   _fnPill('⌃␣', () => _tapKey(0x20, overrideMods: 1)),
                   _fnPill('⇧⌘4', () => _tapKey(0x34, overrideMods: 8 | 4)),
                   _fnPill('⌥⌘⎋', () => _tapKey(0x1B, overrideMods: 8 | 2)),
@@ -450,17 +450,17 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck>
                   _fnPill('Ctrl+S', () => _tapKey(0x73, overrideMods: 1)),
                   _fnPill('Alt+Tab', () => _tapKey(0x09, overrideMods: 2)),
                   _fnPill('Win+D', () => _tapKey(0x64, overrideMods: 8)),
-                  _fnPill('Alt+F4', () => _tapKey(0x73, overrideMods: 2)),
+                  _fnPill('Alt+F4', () => _tapKey(0xE073, overrideMods: 2)),
                   _fnPill('CAD', () => _tapKey(0xF100, overrideMods: 0)),
                 ],
-                _fnPill('Home', () => _tapKey(0x24)),
-                _fnPill('End', () => _tapKey(0x23)),
-                _fnPill('PgUp', () => _tapKey(0x21)),
-                _fnPill('PgDn', () => _tapKey(0x22)),
-                _fnPill('Ins', () => _tapKey(0x2D)),
-                _fnPill('PrtSc', () => _tapKey(0x2C)),
+                _fnPill('Home', () => _tapKey(0xE024)),
+                _fnPill('End', () => _tapKey(0xE023)),
+                _fnPill('PgUp', () => _tapKey(0xE021)),
+                _fnPill('PgDn', () => _tapKey(0xE022)),
+                _fnPill('Ins', () => _tapKey(0xE02D)),
+                _fnPill('PrtSc', () => _tapKey(0xE02C)),
                 for (var i = 0; i < 12; i++)
-                  _fnPill('F${i + 1}', () => _tapKey(0x70 + i)),
+                  _fnPill('F${i + 1}', () => _tapKey(0xE070 + i)),
               ],
             ),
           ),
@@ -472,19 +472,19 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck>
               children: _fnMode
                   ? [
                       _key('Esc', 0x1B, flex: 12, accent: true),
-                      _key('F1', 0x70, flex: 10),
-                      _key('F2', 0x71, flex: 10),
-                      _key('F3', 0x72, flex: 10),
-                      _key('F4', 0x73, flex: 10),
-                      _key('F5', 0x74, flex: 10),
-                      _key('F6', 0x75, flex: 10),
-                      _key('F7', 0x76, flex: 10),
-                      _key('F8', 0x77, flex: 10),
-                      _key('F9', 0x78, flex: 10),
-                      _key('F10', 0x79, flex: 10),
-                      _key('F11', 0x7A, flex: 10),
-                      _key('F12', 0x7B, flex: 10),
-                      _key('Del', 0x2E, flex: 14, accent: true),
+                      _key('F1', 0xE070, flex: 10),
+                      _key('F2', 0xE071, flex: 10),
+                      _key('F3', 0xE072, flex: 10),
+                      _key('F4', 0xE073, flex: 10),
+                      _key('F5', 0xE074, flex: 10),
+                      _key('F6', 0xE075, flex: 10),
+                      _key('F7', 0xE076, flex: 10),
+                      _key('F8', 0xE077, flex: 10),
+                      _key('F9', 0xE078, flex: 10),
+                      _key('F10', 0xE079, flex: 10),
+                      _key('F11', 0xE07A, flex: 10),
+                      _key('F12', 0xE07B, flex: 10),
+                      _key('Del', 0xE02E, flex: 14, accent: true),
                     ]
                   : [
                       _key('Esc', 0x1B, flex: 12, accent: true),
@@ -557,8 +557,8 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck>
                 _charKey(shifted ? '<' : ',', flex: 10),
                 _charKey(shifted ? '>' : '.', flex: 10),
                 _charKey(shifted ? '?' : '/', flex: 10),
-                _key('↑', 0x26, flex: 11, accent: true),
-                _key(_fnMode ? 'Home' : 'Del', _fnMode ? 0x24 : 0x2E,
+                _key('↑', 0xE026, flex: 11, accent: true),
+                _key(_fnMode ? 'Home' : 'Del', _fnMode ? 0xE024 : 0xE02E,
                     flex: 14, accent: true),
               ],
             ),
@@ -579,16 +579,16 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck>
                   },
                 ),
                 _modKey('Ctrl', _ctrl, 0x11, flex: 13, onChanged: (v) => _ctrl = v),
-                _modKey(metaLabel, _meta, 0x5B,
+                _modKey(metaLabel, _meta, 0xE05B,
                     flex: 12, onChanged: (v) => _meta = v),
                 _modKey(_isMacHost ? 'Opt' : 'Alt', _alt, 0x12,
                     flex: 12, onChanged: (v) => _alt = v),
                 _key('Space', 0x20, flex: 44),
-                _key(_fnMode ? 'PgUp' : '←', _fnMode ? 0x21 : 0x25,
+                _key(_fnMode ? 'PgUp' : '←', _fnMode ? 0xE021 : 0xE025,
                     flex: 11, accent: true),
-                _key(_fnMode ? 'PgDn' : '↓', _fnMode ? 0x22 : 0x28,
+                _key(_fnMode ? 'PgDn' : '↓', _fnMode ? 0xE022 : 0xE028,
                     flex: 11, accent: true),
-                _key(_fnMode ? 'End' : '→', _fnMode ? 0x23 : 0x27,
+                _key(_fnMode ? 'End' : '→', _fnMode ? 0xE023 : 0xE027,
                     flex: 11, accent: true),
               ],
             ),
@@ -792,16 +792,17 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck>
               scrollDirection: Axis.horizontal,
               children: [
                 _stripMod('Ctrl', _ctrl, 0x11, (v) => _ctrl = v),
-                _stripMod(metaLabel, _meta, 0x5B, (v) => _meta = v),
+                _stripMod(metaLabel, _meta, 0xE05B, (v) => _meta = v),
                 _stripMod(_isMacHost ? 'Opt' : 'Alt', _alt, 0x12,
                     (v) => _alt = v),
+                if (!_isMacHost) _stripTap('CAD', 0xF100),
                 _stripTap('Esc', 0x1B),
                 _stripTap('Tab', 0x09),
-                _stripTap('←', 0x25),
-                _stripTap('↑', 0x26),
-                _stripTap('↓', 0x28),
-                _stripTap('→', 0x27),
-                _stripTap('Del', 0x2E),
+                _stripTap('←', 0xE025),
+                _stripTap('↑', 0xE026),
+                _stripTap('↓', 0xE028),
+                _stripTap('→', 0xE027),
+                _stripTap('Del', 0xE02E),
                 _stripTap('⌫', 0x08),
                 _stripTap('⏎', 0x0D),
               ],
@@ -906,9 +907,9 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck>
             _ShortcutSpec('Ctrl+F', s.t('sc_find'), 0x66, 1),
             _ShortcutSpec('Alt+Tab', s.t('sc_switch_app'), 0x09, 2),
             _ShortcutSpec('Win+D', s.t('sc_desktop'), 0x64, 8),
-            _ShortcutSpec('Alt+F4', s.t('sc_close_win'), 0x73, 2),
+            _ShortcutSpec('Alt+F4', s.t('sc_close_win'), 0xE073, 2),
             _ShortcutSpec('Ctrl+⇧+Esc', s.t('sc_task_mgr'), 0x1B, 1 | 4),
-            _ShortcutSpec('F5', s.t('sc_refresh'), 0x74, 0),
+            _ShortcutSpec('F5', s.t('sc_refresh'), 0xE074, 0),
             _ShortcutSpec('Ctrl+Alt+Del', 'CAD', 0xF100, 0),
             _ShortcutSpec('Win+L', s.t('sc_lock'), 0xF101, 0),
           ];
@@ -921,7 +922,7 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck>
           Row(
             children: [
               _stripMod('Ctrl', _ctrl, 0x11, (v) => _ctrl = v),
-              _stripMod(isMac ? '⌘' : 'Win', _meta, 0x5B, (v) => _meta = v),
+              _stripMod(isMac ? '⌘' : 'Win', _meta, 0xE05B, (v) => _meta = v),
               _stripMod(isMac ? 'Opt' : 'Alt', _alt, 0x12, (v) => _alt = v),
               _stripMod('Shift', _shift, 0x10, (v) => _shift = v),
               const Spacer(),

@@ -307,28 +307,80 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           const SizedBox(height: 16),
           _SectionHeading(label: s.t('network')),
           _SettingsCard(
+            padding: EdgeInsets.zero,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                TextField(
-                  controller: _serverController,
-                  onChanged: notifier.setSignalServer,
-                  keyboardType: TextInputType.url,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  style: TextStyle(color: p.text, fontSize: 14),
-                  decoration: InputDecoration(
-                    labelText: s.t('signal_server'),
-                    hintText: s.t('signal_hint'),
-                    prefixIcon:
-                        Icon(Icons.dns_outlined, size: 19, color: p.muted),
+                SwitchListTile(
+                  title: Text(
+                    s.t('auto_privacy_mode'),
+                    style: TextStyle(
+                      color: p.text,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    s.t('auto_privacy_mode_sub'),
+                    style: TextStyle(color: p.muted, fontSize: 11),
+                  ),
+                  value: settings.autoPrivacyMode,
+                  onChanged: notifier.setAutoPrivacyMode,
+                ),
+                Divider(height: 1, color: p.border),
+                SwitchListTile(
+                  title: Text(
+                    s.t('lock_after_end'),
+                    style: TextStyle(
+                      color: p.text,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    s.t('lock_after_end_sub'),
+                    style: TextStyle(color: p.muted, fontSize: 11),
+                  ),
+                  value: settings.lockAfterSessionEnd,
+                  onChanged: notifier.setLockAfterSessionEnd,
+                ),
+                Divider(height: 1, color: p.border),
+                SwitchListTile(
+                  title: Text(
+                    s.t('mute_remote_speakers'),
+                    style: TextStyle(
+                      color: p.text,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    s.t('mute_remote_speakers_sub'),
+                    style: TextStyle(color: p.muted, fontSize: 11),
+                  ),
+                  value: settings.muteRemoteSpeakers,
+                  onChanged: notifier.setMuteRemoteSpeakers,
+                ),
+                Divider(height: 1, color: p.border),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+                  child: TextField(
+                    controller: _serverController,
+                    onChanged: notifier.setSignalServer,
+                    keyboardType: TextInputType.url,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    style: TextStyle(color: p.text, fontSize: 14),
+                    decoration: InputDecoration(
+                      labelText: s.t('signal_server'),
+                      hintText: s.t('signal_hint'),
+                      prefixIcon:
+                          Icon(Icons.dns_outlined, size: 19, color: p.muted),
+                    ),
                   ),
                 ),
-                const SizedBox(height: 12),
                 Divider(height: 1, color: p.border),
-                const SizedBox(height: 4),
                 ListTile(
-                  contentPadding: EdgeInsets.zero,
                   leading: Icon(Icons.key_outlined, size: 20, color: p.muted),
                   title: Text(
                     s.t('clear_all_passwords'),

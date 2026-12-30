@@ -146,13 +146,16 @@ class ViewerSettings {
     this.themeMode = ThemeMode.dark,
     this.language = AppLanguage.zhCn,
     this.defaultScene = ScenePolicy.balanced,
-    this.touchMode = TouchInputMode.trackpad,
+    this.touchMode = TouchInputMode.directTouch,
     this.signalServer = '',
     this.preferHardwareDecode = true,
     this.keepScreenOn = true,
     this.muteAudioByDefault = false,
     this.showHudByDefault = true,
     this.overlayOpacity = 0.72,
+    this.autoPrivacyMode = false,
+    this.lockAfterSessionEnd = false,
+    this.muteRemoteSpeakers = false,
   });
 
   final ThemeMode themeMode;
@@ -165,6 +168,9 @@ class ViewerSettings {
   final bool muteAudioByDefault;
   final bool showHudByDefault;
   final double overlayOpacity;
+  final bool autoPrivacyMode;
+  final bool lockAfterSessionEnd;
+  final bool muteRemoteSpeakers;
 
   ViewerSettings copyWith({
     ThemeMode? themeMode,
@@ -177,6 +183,9 @@ class ViewerSettings {
     bool? muteAudioByDefault,
     bool? showHudByDefault,
     double? overlayOpacity,
+    bool? autoPrivacyMode,
+    bool? lockAfterSessionEnd,
+    bool? muteRemoteSpeakers,
   }) {
     return ViewerSettings(
       themeMode: themeMode ?? this.themeMode,
@@ -189,6 +198,9 @@ class ViewerSettings {
       muteAudioByDefault: muteAudioByDefault ?? this.muteAudioByDefault,
       showHudByDefault: showHudByDefault ?? this.showHudByDefault,
       overlayOpacity: overlayOpacity ?? this.overlayOpacity,
+      autoPrivacyMode: autoPrivacyMode ?? this.autoPrivacyMode,
+      lockAfterSessionEnd: lockAfterSessionEnd ?? this.lockAfterSessionEnd,
+      muteRemoteSpeakers: muteRemoteSpeakers ?? this.muteRemoteSpeakers,
     );
   }
 }
@@ -212,7 +224,8 @@ class ViewerSettingsNotifier extends StateNotifier<ViewerSettings> {
         language: AppLanguage.values[(map['language'] as int? ?? 1)
             .clamp(0, AppLanguage.values.length - 1)],
         defaultScene: ScenePolicy.fromWire(map['defaultScene'] as int? ?? 2),
-        touchMode: TouchInputMode.values[(map['touchMode'] as int? ?? 0)
+        touchMode: TouchInputMode.values[
+            (map['touchMode'] as int? ?? TouchInputMode.directTouch.index)
             .clamp(0, TouchInputMode.values.length - 1)],
         signalServer: (map['signalServer'] as String?) ?? '',
         preferHardwareDecode: map['preferHardwareDecode'] as bool? ?? true,
@@ -221,6 +234,9 @@ class ViewerSettingsNotifier extends StateNotifier<ViewerSettings> {
         showHudByDefault: map['showHudByDefault'] as bool? ?? true,
         overlayOpacity:
             ((map['overlayOpacity'] as num?)?.toDouble() ?? 0.72).clamp(0.25, 1.0),
+        autoPrivacyMode: map['autoPrivacyMode'] as bool? ?? false,
+        lockAfterSessionEnd: map['lockAfterSessionEnd'] as bool? ?? false,
+        muteRemoteSpeakers: map['muteRemoteSpeakers'] as bool? ?? false,
       );
     } catch (_) {
       // Safe fallback in headless tests.
@@ -243,6 +259,9 @@ class ViewerSettingsNotifier extends StateNotifier<ViewerSettings> {
           'muteAudioByDefault': state.muteAudioByDefault,
           'showHudByDefault': state.showHudByDefault,
           'overlayOpacity': state.overlayOpacity,
+          'autoPrivacyMode': state.autoPrivacyMode,
+          'lockAfterSessionEnd': state.lockAfterSessionEnd,
+          'muteRemoteSpeakers': state.muteRemoteSpeakers,
         }),
       );
     } catch (_) {}
@@ -295,6 +314,21 @@ class ViewerSettingsNotifier extends StateNotifier<ViewerSettings> {
 
   void setOverlayOpacity(double opacity) {
     state = state.copyWith(overlayOpacity: opacity.clamp(0.25, 1.0));
+    _persist();
+  }
+
+  void setAutoPrivacyMode(bool enabled) {
+    state = state.copyWith(autoPrivacyMode: enabled);
+    _persist();
+  }
+
+  void setLockAfterSessionEnd(bool enabled) {
+    state = state.copyWith(lockAfterSessionEnd: enabled);
+    _persist();
+  }
+
+  void setMuteRemoteSpeakers(bool enabled) {
+    state = state.copyWith(muteRemoteSpeakers: enabled);
     _persist();
   }
 }

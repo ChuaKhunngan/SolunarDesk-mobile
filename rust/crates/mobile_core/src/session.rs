@@ -117,6 +117,7 @@ struct LiveSessionState {
     remote_platform: String,
     last_error: String,
     pending_clipboard: Option<String>,
+    pending_notices: VecDeque<String>,
     video_queue: VecDeque<EncodedFrame>,
     audio_sample_rate: u32,
     audio_channels: u32,
@@ -151,6 +152,7 @@ impl LiveSessionState {
             remote_platform: String::new(),
             last_error: String::new(),
             pending_clipboard: None,
+            pending_notices: VecDeque::with_capacity(8),
             video_queue: VecDeque::with_capacity(MAX_VIDEO_QUEUE_FRAMES),
             audio_sample_rate: 48_000,
             audio_channels: 2,
@@ -327,6 +329,32 @@ impl ManagedSession {
                     KernelEvent::DelayTelemetry { rtt_ms } => {
                         guard.rtt_ms = rtt_ms as f32;
                     }
+                    KernelEvent::BackNotification {
+                        privacy_state,
+                        block_input_state,
+                    } => {
+                        let code = match (privacy_state, block_input_state) {
+                            (2, _) => Some("prv_other"),
+                            (3, _) => Some("prv_unsupported"),
+                            (4, _) => Some("prv_on"),
+                            (5, _) => Some("prv_denied"),
+                            (6 | 7, _) => Some("prv_failed"),
+                            (8, _) => Some("prv_off"),
+                            (9, _) => Some("prv_off_peer"),
+                            (10 | 11, _) => Some("prv_off_failed"),
+                            (_, 2) => Some("blk_on"),
+                            (_, 3) => Some("blk_failed"),
+                            (_, 4) => Some("blk_off"),
+                            (_, 5) => Some("blk_off_failed"),
+                            _ => None,
+                        };
+                        if let Some(c) = code {
+                            if guard.pending_notices.len() >= 8 {
+                                guard.pending_notices.pop_front();
+                            }
+                            guard.pending_notices.push_back(c.to_owned());
+                        }
+                    }
                     KernelEvent::CloseReason(reason) => {
                         guard.last_error = reason;
                         guard.phase = SessionPhase::Disconnected;
@@ -443,6 +471,9 @@ impl SessionRegistry {
                 scene_policy: Some(preset as u32),
                 fps_mode: Some(profile.fps_mode),
                 max_bitrate_kbps: Some(profile.max_bitrate_kbps),
+                lock_after_session_end: None,
+                block_input: None,
+                mute_remote_speakers: None,
             });
             let _ = tx.send(KernelCommand::RefreshVideo(Some(display)));
         }
@@ -462,9 +493,104 @@ impl SessionRegistry {
                 scene_policy: None,
                 fps_mode: None,
                 max_bitrate_kbps: None,
+                lock_after_session_end: None,
+                block_input: None,
+                mute_remote_speakers: None,
             });
         }
         true
+    }
+
+    pub fn set_privacy_mode(&self, id: u64, on: bool) -> bool {
+        let map = self.sessions.lock().expect("session registry poisoned");
+        let Some(session) = map.get(&id) else {
+            return false;
+        };
+        if let Some(tx) = &session.cmd_tx {
+            let _ = tx.send(KernelCommand::TogglePrivacyMode(on));
+        }
+        true
+    }
+
+    pub fn set_lock_after_end(&self, id: u64, enabled: bool) -> bool {
+        let map = self.sessions.lock().expect("session registry poisoned");
+        let Some(session) = map.get(&id) else {
+            return false;
+        };
+        if let Some(tx) = &session.cmd_tx {
+            let _ = tx.send(KernelCommand::UpdateOptions {
+                image_quality: None,
+                custom_fps: None,
+                disable_audio: None,
+                scene_policy: None,
+                fps_mode: None,
+                max_bitrate_kbps: None,
+                lock_after_session_end: Some(enabled),
+                block_input: None,
+                mute_remote_speakers: None,
+            });
+        }
+        true
+    }
+
+    pub fn set_block_input(&self, id: u64, enabled: bool) -> bool {
+        let map = self.sessions.lock().expect("session registry poisoned");
+        let Some(session) = map.get(&id) else {
+            return false;
+        };
+        if let Some(tx) = &session.cmd_tx {
+            let _ = tx.send(KernelCommand::UpdateOptions {
+                image_quality: None,
+                custom_fps: None,
+                disable_audio: None,
+                scene_policy: None,
+                fps_mode: None,
+                max_bitrate_kbps: None,
+                lock_after_session_end: None,
+                block_input: Some(enabled),
+                mute_remote_speakers: None,
+            });
+        }
+        true
+    }
+
+    pub fn set_mute_remote_speakers(&self, id: u64, muted: bool) -> bool {
+        let map = self.sessions.lock().expect("session registry poisoned");
+        let Some(session) = map.get(&id) else {
+            return false;
+        };
+        if let Some(tx) = &session.cmd_tx {
+            let _ = tx.send(KernelCommand::UpdateOptions {
+                image_quality: None,
+                custom_fps: None,
+                disable_audio: None,
+                scene_policy: None,
+                fps_mode: None,
+                max_bitrate_kbps: None,
+                lock_after_session_end: None,
+                block_input: None,
+                mute_remote_speakers: Some(muted),
+            });
+        }
+        true
+    }
+
+    pub fn restart_remote_device(&self, id: u64) -> bool {
+        let map = self.sessions.lock().expect("session registry poisoned");
+        let Some(session) = map.get(&id) else {
+            return false;
+        };
+        if let Some(tx) = &session.cmd_tx {
+            let _ = tx.send(KernelCommand::RestartRemoteDevice);
+        }
+        true
+    }
+
+    pub fn poll_notice(&self, id: u64) -> Option<String> {
+        let map = self.sessions.lock().expect("session registry poisoned");
+        let session = map.get(&id)?;
+        let mut guard = session.state.lock().ok()?;
+        guard.pending_notices.pop_front()
     }
 
     pub fn send_clipboard(&self, id: u64, text: &str) -> bool {
@@ -733,8 +859,14 @@ impl SessionRegistry {
     }
 }
 
-/// Maps Windows-style virtual key codes (sent by Flutter's modifier bar / HUD)
-/// to Protocol A `ControlKey` wire enum values.
+/// Maps mobile key codes (sent by Flutter's virtual keyboard / HUD and Android
+/// `HardwareInputBridge`) to Protocol A `ControlKey` wire enum values.
+///
+/// Printable ASCII (`0x21..=0x7E`) is NEVER mapped here so lowercase letters
+/// (`'p'..'z'`), punctuation (`'-'`, `'.'`, `','`, `'\''`, `'['`, `'\\'`), and
+/// shortcut combinations (`Ctrl+V/Z/S/X`) always pass through as `chr`.
+/// Non-ASCII-safe control keys (`PageUp..Delete`, `Meta`, `F1..F12`) use the
+/// collision-free `0xE000 | vk` Private Use Area namespace.
 fn vk_to_control_key(vk: u32) -> Option<u32> {
     let ck = match vk {
         0x08 => 2,  // Backspace
@@ -746,30 +878,30 @@ fn vk_to_control_key(vk: u32) -> Option<u32> {
         0x14 => 3,  // CapsLock
         0x1B => 8,  // Escape
         0x20 => 30, // Space
-        0x21 => 26, // PageUp
-        0x22 => 25, // PageDown
-        0x23 => 7,  // End
-        0x24 => 21, // Home
-        0x25 => 22, // LeftArrow
-        0x26 => 32, // UpArrow
-        0x27 => 28, // RightArrow
-        0x28 => 6,  // DownArrow
-        0x2C => 57, // PrintScreen / Snapshot
-        0x2D => 58, // Insert
-        0x2E => 5,  // Delete
-        0x5B | 0x5C => 23, // Meta (Win/Cmd)
-        0x70 => 9,  // F1
-        0x71 => 13, // F2
-        0x72 => 14, // F3
-        0x73 => 15, // F4
-        0x74 => 16, // F5
-        0x75 => 17, // F6
-        0x76 => 18, // F7
-        0x77 => 19, // F8
-        0x78 => 20, // F9
-        0x79 => 10, // F10
-        0x7A => 11, // F11
-        0x7B => 12, // F12
+        0xE021 => 26, // PageUp
+        0xE022 => 25, // PageDown
+        0xE023 => 7,  // End
+        0xE024 => 21, // Home
+        0xE025 => 22, // LeftArrow
+        0xE026 => 32, // UpArrow
+        0xE027 => 28, // RightArrow
+        0xE028 => 6,  // DownArrow
+        0xE02C => 57, // PrintScreen / Snapshot
+        0xE02D => 58, // Insert
+        0xE02E => 5,  // Delete
+        0xE05B | 0xE05C => 23, // Meta (Win/Cmd)
+        0xE070 => 9,  // F1
+        0xE071 => 13, // F2
+        0xE072 => 14, // F3
+        0xE073 => 15, // F4
+        0xE074 => 16, // F5
+        0xE075 => 17, // F6
+        0xE076 => 18, // F7
+        0xE077 => 19, // F8
+        0xE078 => 20, // F9
+        0xE079 => 10, // F10
+        0xE07A => 11, // F11
+        0xE07B => 12, // F12
         0xF100 => 100, // Ctrl+Alt+Del
         0xF101 => 101, // LockScreen
         _ => return None,
@@ -782,15 +914,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vk_maps_to_protocol_a_control_keys() {
+    fn vk_maps_to_protocol_a_control_keys_without_ascii_collision() {
         assert_eq!(vk_to_control_key(0x11), Some(4)); // Control
         assert_eq!(vk_to_control_key(0x12), Some(1)); // Alt
         assert_eq!(vk_to_control_key(0x10), Some(29)); // Shift
-        assert_eq!(vk_to_control_key(0x5B), Some(23)); // Meta
+        assert_eq!(vk_to_control_key(0xE05B), Some(23)); // Meta
         assert_eq!(vk_to_control_key(0x1B), Some(8)); // Escape
         assert_eq!(vk_to_control_key(0x20), Some(30)); // Space
-        assert_eq!(vk_to_control_key(0x74), Some(16)); // F5
-        assert_eq!(vk_to_control_key(0x52), None); // 'R' stays chr
+        assert_eq!(vk_to_control_key(0xE074), Some(16)); // F5
+        assert_eq!(vk_to_control_key(0xE02E), Some(5)); // Delete
+        assert_eq!(vk_to_control_key(0xF100), Some(100)); // Ctrl+Alt+Del
+        assert_eq!(vk_to_control_key(0xF101), Some(101)); // LockScreen
+        // Every printable ASCII character (0x21..=0x7E) must remain `chr`
+        for ch in 0x21u32..=0x7Eu32 {
+            assert_eq!(vk_to_control_key(ch), None, "ASCII 0x{ch:02X} collided with ControlKey");
+        }
     }
 
     #[test]

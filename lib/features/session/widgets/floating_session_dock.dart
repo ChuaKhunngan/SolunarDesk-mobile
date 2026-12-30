@@ -25,6 +25,11 @@ class FloatingSessionDock extends StatefulWidget {
     required this.muted,
     required this.isLandscape,
     required this.fillScreen,
+    required this.privacyMode,
+    required this.lockAfterEnd,
+    required this.blockRemoteInput,
+    required this.muteRemoteSpeakers,
+    required this.viewOnly,
     required this.onSceneChanged,
     required this.onTouchModeChanged,
     required this.onOverlayPresetChanged,
@@ -34,6 +39,14 @@ class FloatingSessionDock extends StatefulWidget {
     required this.onToggleMute,
     required this.onToggleOrientation,
     required this.onToggleFillScreen,
+    required this.onTogglePrivacyMode,
+    required this.onToggleLockAfterEnd,
+    required this.onToggleBlockRemoteInput,
+    required this.onToggleMuteRemoteSpeakers,
+    required this.onToggleViewOnly,
+    required this.onLockScreenNow,
+    required this.onSendCtrlAltDel,
+    required this.onRestartRemote,
     required this.onDisconnect,
   });
 
@@ -48,6 +61,11 @@ class FloatingSessionDock extends StatefulWidget {
   final bool muted;
   final bool isLandscape;
   final bool fillScreen;
+  final bool privacyMode;
+  final bool lockAfterEnd;
+  final bool blockRemoteInput;
+  final bool muteRemoteSpeakers;
+  final bool viewOnly;
 
   final ValueChanged<ScenePolicy> onSceneChanged;
   final ValueChanged<TouchInputMode> onTouchModeChanged;
@@ -58,6 +76,14 @@ class FloatingSessionDock extends StatefulWidget {
   final VoidCallback onToggleMute;
   final VoidCallback onToggleOrientation;
   final VoidCallback onToggleFillScreen;
+  final VoidCallback onTogglePrivacyMode;
+  final VoidCallback onToggleLockAfterEnd;
+  final VoidCallback onToggleBlockRemoteInput;
+  final VoidCallback onToggleMuteRemoteSpeakers;
+  final VoidCallback onToggleViewOnly;
+  final VoidCallback onLockScreenNow;
+  final VoidCallback onSendCtrlAltDel;
+  final VoidCallback onRestartRemote;
   final VoidCallback onDisconnect;
 
   @override
@@ -383,6 +409,79 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
                             ),
 
                             const SizedBox(height: 12),
+                            _sectionLabel(s.t('remote_security')),
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                _toggleChip(
+                                  icon: Icons.visibility_off_outlined,
+                                  label: s.t('privacy_mode'),
+                                  selected: widget.privacyMode,
+                                  onTap: widget.onTogglePrivacyMode,
+                                ),
+                                _toggleChip(
+                                  icon: Icons.lock_clock_outlined,
+                                  label: s.t('lock_after_end'),
+                                  selected: widget.lockAfterEnd,
+                                  onTap: widget.onToggleLockAfterEnd,
+                                ),
+                                _toggleChip(
+                                  icon: Icons.do_not_touch_outlined,
+                                  label: s.t('view_only'),
+                                  selected: widget.viewOnly,
+                                  accentColor: const Color(0xFFD97706),
+                                  onTap: widget.onToggleViewOnly,
+                                ),
+                                _toggleChip(
+                                  icon: Icons.phonelink_lock_outlined,
+                                  label: s.t('block_remote_input'),
+                                  selected: widget.blockRemoteInput,
+                                  onTap: widget.onToggleBlockRemoteInput,
+                                ),
+                                _toggleChip(
+                                  icon: Icons.volume_mute_outlined,
+                                  label: s.t('mute_remote_speakers'),
+                                  selected: widget.muteRemoteSpeakers,
+                                  onTap: widget.onToggleMuteRemoteSpeakers,
+                                ),
+                              ],
+                            ),
+
+                            const SizedBox(height: 10),
+                            _sectionLabel(s.t('remote_system')),
+                            const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: _systemBtn(
+                                    icon: Icons.lock_outline_rounded,
+                                    label: s.t('lock_now'),
+                                    onTap: widget.onLockScreenNow,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: _systemBtn(
+                                    icon: Icons.admin_panel_settings_outlined,
+                                    label: s.t('ctrl_alt_del'),
+                                    onTap: widget.onSendCtrlAltDel,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: _systemBtn(
+                                    icon: Icons.restart_alt_rounded,
+                                    label: s.t('restart_remote'),
+                                    danger: true,
+                                    onTap: widget.onRestartRemote,
+                                  ),
+                                ),
+                              ],
+                            ),
+
+                            const SizedBox(height: 12),
                             _sectionLabel(s.t('default_touch')),
                             const SizedBox(height: 6),
                             Wrap(
@@ -545,6 +644,100 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
         color: Color(0xFF8E9AB5),
         fontSize: 11,
         fontWeight: FontWeight.w600,
+      ),
+    );
+  }
+
+  Widget _toggleChip({
+    required IconData icon,
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+    Color accentColor = const Color(0xFF6E6BFF),
+  }) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: () {
+        HapticFeedback.selectionClick();
+        onTap();
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+        decoration: BoxDecoration(
+          color: selected ? accentColor : const Color(0xFF171E2E),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: selected
+                ? accentColor.withValues(alpha: 0.9)
+                : const Color(0xFF26314A),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 13,
+              color: selected ? Colors.white : const Color(0xFFB4C0DA),
+            ),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _systemBtn({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+    bool danger = false,
+  }) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(9),
+      onTap: () {
+        HapticFeedback.selectionClick();
+        onTap();
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 7),
+        decoration: BoxDecoration(
+          color: danger ? const Color(0xFF2A1920) : const Color(0xFF171E2E),
+          borderRadius: BorderRadius.circular(9),
+          border: Border.all(
+            color: danger ? const Color(0xFF5E2A36) : const Color(0xFF26314A),
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 15,
+              color:
+                  danger ? const Color(0xFFFF8A8A) : const Color(0xFFC8D2E8),
+            ),
+            const SizedBox(height: 3),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: danger ? const Color(0xFFFFB4B4) : Colors.white,
+                fontSize: 10,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

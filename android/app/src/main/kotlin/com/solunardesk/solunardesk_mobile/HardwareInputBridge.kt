@@ -251,28 +251,28 @@ class HardwareInputBridge {
     private fun androidKeyCodeToVk(keyCode: Int): Int? = when (keyCode) {
         in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 0x41 + (keyCode - KeyEvent.KEYCODE_A)
         in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> 0x30 + (keyCode - KeyEvent.KEYCODE_0)
-        in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> 0x70 + (keyCode - KeyEvent.KEYCODE_F1)
+        in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> 0xE070 + (keyCode - KeyEvent.KEYCODE_F1)
         KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 0x0D
         KeyEvent.KEYCODE_DEL -> 0x08
-        KeyEvent.KEYCODE_FORWARD_DEL -> 0x2E
+        KeyEvent.KEYCODE_FORWARD_DEL -> 0xE02E
         KeyEvent.KEYCODE_TAB -> 0x09
         KeyEvent.KEYCODE_SPACE -> 0x20
         KeyEvent.KEYCODE_ESCAPE -> 0x1B
-        KeyEvent.KEYCODE_DPAD_LEFT -> 0x25
-        KeyEvent.KEYCODE_DPAD_UP -> 0x26
-        KeyEvent.KEYCODE_DPAD_RIGHT -> 0x27
-        KeyEvent.KEYCODE_DPAD_DOWN -> 0x28
-        KeyEvent.KEYCODE_MOVE_HOME -> 0x24
-        KeyEvent.KEYCODE_MOVE_END -> 0x23
-        KeyEvent.KEYCODE_PAGE_UP -> 0x21
-        KeyEvent.KEYCODE_PAGE_DOWN -> 0x22
-        KeyEvent.KEYCODE_INSERT -> 0x2D
-        KeyEvent.KEYCODE_SYSRQ -> 0x2C
+        KeyEvent.KEYCODE_DPAD_LEFT -> 0xE025
+        KeyEvent.KEYCODE_DPAD_UP -> 0xE026
+        KeyEvent.KEYCODE_DPAD_RIGHT -> 0xE027
+        KeyEvent.KEYCODE_DPAD_DOWN -> 0xE028
+        KeyEvent.KEYCODE_MOVE_HOME -> 0xE024
+        KeyEvent.KEYCODE_MOVE_END -> 0xE023
+        KeyEvent.KEYCODE_PAGE_UP -> 0xE021
+        KeyEvent.KEYCODE_PAGE_DOWN -> 0xE022
+        KeyEvent.KEYCODE_INSERT -> 0xE02D
+        KeyEvent.KEYCODE_SYSRQ -> 0xE02C
         KeyEvent.KEYCODE_CAPS_LOCK -> 0x14
         KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT -> 0x10
         KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT -> 0x11
         KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT -> 0x12
-        KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT -> 0x5B
+        KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT -> 0xE05B
         KeyEvent.KEYCODE_MINUS -> 0x2D
         KeyEvent.KEYCODE_EQUALS -> 0x3D
         KeyEvent.KEYCODE_LEFT_BRACKET -> 0x5B

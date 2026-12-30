@@ -9,8 +9,9 @@ use crate::signal::establish_transport;
 use crate::wire::{
     decode_id_pk_proto, decode_session_message, encode_clipboard_text, encode_gamepad_payload,
     encode_key_event, encode_login_request, encode_mouse_event, encode_option_message,
-    encode_public_key_message, encode_refresh_video, encode_switch_display,
-    encode_test_delay_message, LoginResultMsg, SessionInbound,
+    encode_public_key_message, encode_refresh_video, encode_restart_remote_device,
+    encode_switch_display, encode_test_delay_message, encode_toggle_privacy_mode, LoginResultMsg,
+    SessionInbound,
 };
 use base64::Engine;
 use crypto_box::aead::Aead;
@@ -212,7 +213,8 @@ async fn run_session_loop(
     let secured = master_key.is_some();
 
     let _ = evt_tx.send(KernelEvent::StateChanged(KernelState::Authenticating));
-    let peer_info = authenticate_session(&cfg, &mut established.stream, established.transport, secured).await?;
+    let (peer_info, direct_input_key) =
+        authenticate_session(&cfg, &mut established.stream, established.transport, secured).await?;
 
     let _ = evt_tx.send(KernelEvent::Connected(peer_info));
     let _ = evt_tx.send(KernelEvent::StateChanged(KernelState::Streaming));
@@ -223,18 +225,19 @@ async fn run_session_loop(
     let transport = established.transport;
     let (echo_tx, mut echo_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
-    // On SLNP v2.0 or KCP-over-UDP sessions with E2EE, asynchronously open the dedicated
-    // encrypted priority-0 input lane so pointer/keyboard/gamepad events never contend
-    // with video keyframes. If the host doesn't accept it, stay on primary stream.
+    // On SLNP v2.0 or KCP-over-UDP sessions, asynchronously open the dedicated
+    // encrypted priority-0 input lane ONLY when the host returned `direct_input_key`
+    // in LoginResponse (confirming it spawned LANE_INPUT with that exact PSK).
+    // Otherwise stay on the primary stream so input events are never dropped.
     let (input_lane_tx, mut input_lane_rx) =
         tokio::sync::oneshot::channel::<(Option<ProtocolReader>, ProtocolWriter)>();
-    if let (Some(slnp_in), Some(key)) = (established.slnp_input, master_key) {
+    if let (Some(slnp_in), Some(key)) = (established.slnp_input, direct_input_key) {
         tokio::spawn(async move {
             if let Ok(in_wr) = slnp_in.open_input_lane(key).await {
                 let _ = input_lane_tx.send((None, in_wr));
             }
         });
-    } else if let (Some(sibling), Some(key)) = (established.kcp_sibling, master_key) {
+    } else if let (Some(sibling), Some(key)) = (established.kcp_sibling, direct_input_key) {
         tokio::spawn(async move {
             if let Ok((in_rd, in_wr)) = sibling.open_input_lane(key).await {
                 let _ = input_lane_tx.send((Some(in_rd), in_wr));
@@ -333,6 +336,9 @@ async fn run_session_loop(
                             scene_policy,
                             fps_mode,
                             max_bitrate_kbps,
+                            lock_after_session_end,
+                            block_input,
+                            mute_remote_speakers,
                         } => {
                             let bytes = encode_option_message(
                                 image_quality,
@@ -341,7 +347,18 @@ async fn run_session_loop(
                                 scene_policy,
                                 fps_mode,
                                 max_bitrate_kbps,
+                                lock_after_session_end,
+                                block_input,
+                                mute_remote_speakers,
                             );
+                            writer.send_frame(&bytes).await
+                        }
+                        KernelCommand::TogglePrivacyMode(on) => {
+                            let bytes = encode_toggle_privacy_mode(on);
+                            writer.send_frame(&bytes).await
+                        }
+                        KernelCommand::RestartRemoteDevice => {
+                            let bytes = encode_restart_remote_device();
                             writer.send_frame(&bytes).await
                         }
                         KernelCommand::SendClipboard(text) => {
@@ -423,6 +440,15 @@ async fn run_session_loop(
                         let _ = evt_tx.send(KernelEvent::DelayTelemetry { rtt_ms: td.last_delay });
                     }
                 }
+                SessionInbound::BackNotification {
+                    privacy_state,
+                    block_input_state,
+                } => {
+                    let _ = evt_tx.send(KernelEvent::BackNotification {
+                        privacy_state,
+                        block_input_state,
+                    });
+                }
                 SessionInbound::CloseReason(reason) => {
                     let _ = evt_tx.send(KernelEvent::CloseReason(reason));
                     break Ok(());
@@ -441,7 +467,7 @@ async fn authenticate_session(
     stream: &mut ProtocolTcpStream,
     transport: crate::kernel::TransportKind,
     secured: bool,
-) -> Result<RemotePeerInfo, ClientError> {
+) -> Result<(RemotePeerInfo, Option<[u8; 32]>), ClientError> {
     let session_id: u64 = rand::random::<u64>().max(1);
     let mut login_sent = false;
 
@@ -473,12 +499,17 @@ async fn authenticate_session(
                     cfg.fps_mode,
                     cfg.max_bitrate_kbps,
                     cfg.disable_audio,
+                    cfg.lock_after_session_end,
+                    cfg.mute_remote_speakers,
                 );
                 stream.send_frame(&login).await?;
                 login_sent = true;
             }
-            SessionInbound::LoginResponse(LoginResultMsg::PeerInfo(pi)) => {
-                return Ok(pi);
+            SessionInbound::LoginResponse(LoginResultMsg::PeerInfo {
+                info,
+                direct_input_key,
+            }) => {
+                return Ok((info, direct_input_key));
             }
             SessionInbound::LoginResponse(LoginResultMsg::Error(err)) => {
                 return Err(ClientError::LoginRejected(err));

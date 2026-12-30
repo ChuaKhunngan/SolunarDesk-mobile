@@ -55,6 +55,8 @@ pub struct ProtocolConfig {
     pub fps_mode: u32,
     pub max_bitrate_kbps: u32,
     pub disable_audio: bool,
+    pub lock_after_session_end: bool,
+    pub mute_remote_speakers: bool,
 }
 
 impl ProtocolConfig {
@@ -79,6 +81,8 @@ impl ProtocolConfig {
             fps_mode: 2,
             max_bitrate_kbps: 25_000,
             disable_audio: false,
+            lock_after_session_end: false,
+            mute_remote_speakers: false,
         }
     }
 }
@@ -124,6 +128,10 @@ pub enum KernelEvent {
     AudioFrame(Vec<u8>),
     Clipboard(String),
     DelayTelemetry { rtt_ms: u32 },
+    BackNotification {
+        privacy_state: u8,
+        block_input_state: u8,
+    },
     CloseReason(String),
     Error(String),
 }
@@ -153,7 +161,12 @@ pub enum KernelCommand {
         scene_policy: Option<u32>,
         fps_mode: Option<u32>,
         max_bitrate_kbps: Option<u32>,
+        lock_after_session_end: Option<bool>,
+        block_input: Option<bool>,
+        mute_remote_speakers: Option<bool>,
     },
+    TogglePrivacyMode(bool),
+    RestartRemoteDevice,
     SendClipboard(String),
     RefreshVideo(Option<i32>),
     SwitchDisplay(i32),

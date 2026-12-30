@@ -291,6 +291,11 @@ class MobileCoreBridge {
   _CloseDart? _close;
   _SetSceneDart? _setScene;
   _SetMutedDart? _setAudioMuted;
+  _SetMutedDart? _setPrivacyMode;
+  _SetMutedDart? _setLockAfterEnd;
+  _SetMutedDart? _setBlockInput;
+  _SetMutedDart? _setMuteRemoteSpeakers;
+  _CloseDart? _restartRemote;
   _SwitchDisplayDart? _switchDisplay;
   _RefreshVideoDart? _refreshVideo;
   _SendPointerDart? _sendPointer;
@@ -303,6 +308,7 @@ class MobileCoreBridge {
   _PollAudioDart? _pollAudio;
   _FreeAudioDart? _freeAudio;
   _ReadStringBufDart? _pollClipboard;
+  _ReadStringBufDart? _pollNotice;
   _ReadStringBufDart? _peerMeta;
   _ReadStringBufDart? _lastError;
   _TelemetryDart? _telemetry;
@@ -330,6 +336,22 @@ class MobileCoreBridge {
       );
       _setAudioMuted = lib.lookupFunction<_SetMutedNative, _SetMutedDart>(
         'sm_session_set_audio_muted',
+      );
+      _setPrivacyMode = lib.lookupFunction<_SetMutedNative, _SetMutedDart>(
+        'sm_session_set_privacy_mode',
+      );
+      _setLockAfterEnd = lib.lookupFunction<_SetMutedNative, _SetMutedDart>(
+        'sm_session_set_lock_after_end',
+      );
+      _setBlockInput = lib.lookupFunction<_SetMutedNative, _SetMutedDart>(
+        'sm_session_set_block_input',
+      );
+      _setMuteRemoteSpeakers =
+          lib.lookupFunction<_SetMutedNative, _SetMutedDart>(
+        'sm_session_set_mute_remote_speakers',
+      );
+      _restartRemote = lib.lookupFunction<_CloseNative, _CloseDart>(
+        'sm_session_restart_remote',
       );
       _switchDisplay =
           lib.lookupFunction<_SwitchDisplayNative, _SwitchDisplayDart>(
@@ -369,6 +391,9 @@ class MobileCoreBridge {
       _pollClipboard =
           lib.lookupFunction<_ReadStringBufNative, _ReadStringBufDart>(
         'sm_session_poll_clipboard',
+      );
+      _pollNotice = lib.lookupFunction<_ReadStringBufNative, _ReadStringBufDart>(
+        'sm_session_poll_notice',
       );
       _peerMeta = lib.lookupFunction<_ReadStringBufNative, _ReadStringBufDart>(
         'sm_session_peer_meta',
@@ -448,6 +473,49 @@ class MobileCoreBridge {
   void setAudioMuted(int handle, bool muted) {
     if (_nativeReady && _setAudioMuted != null) {
       _setAudioMuted!(handle, muted);
+    }
+  }
+
+  void setPrivacyMode(int handle, bool on) {
+    if (_nativeReady && _setPrivacyMode != null) {
+      _setPrivacyMode!(handle, on);
+    }
+  }
+
+  void setLockAfterEnd(int handle, bool enabled) {
+    if (_nativeReady && _setLockAfterEnd != null) {
+      _setLockAfterEnd!(handle, enabled);
+    }
+  }
+
+  void setBlockInput(int handle, bool enabled) {
+    if (_nativeReady && _setBlockInput != null) {
+      _setBlockInput!(handle, enabled);
+    }
+  }
+
+  void setMuteRemoteSpeakers(int handle, bool muted) {
+    if (_nativeReady && _setMuteRemoteSpeakers != null) {
+      _setMuteRemoteSpeakers!(handle, muted);
+    }
+  }
+
+  void restartRemoteDevice(int handle) {
+    if (_nativeReady && _restartRemote != null) {
+      _restartRemote!(handle);
+    }
+  }
+
+  String? pollNotice(int handle) {
+    if (!_nativeReady || _pollNotice == null) return null;
+    const cap = 128;
+    final buf = calloc<ffi.Uint8>(cap);
+    try {
+      final len = _pollNotice!(handle, buf, cap);
+      if (len == 0) return null;
+      return utf8.decode(buf.asTypedList(len), allowMalformed: true);
+    } finally {
+      calloc.free(buf);
     }
   }
 

@@ -1182,6 +1182,8 @@ pub async fn connect_slnp_over_udp(
         let mut hs_reply = Some(hs_tx);
         let mut peer_ext_sack = false;
         let mut peer_input_open = false;
+        let mut pending_input_open: Option<oneshot::Sender<Result<(), ()>>> = None;
+        let mut last_lane_open_at = epoch;
         let mut srtt_us: u32 = 30_000;
 
         let send_hello = |sock: &Arc<UdpSocket>, pqc: &Option<PqcClientState>| {
@@ -1242,7 +1244,12 @@ pub async fn connect_slnp_over_udp(
                             ts_us: now_us(epoch),
                         };
                         let _ = sock_engine.send(&open_hdr.encode_with_payload(&[])).await;
-                        let _ = reply.send(Ok(()));
+                        if peer_input_open {
+                            let _ = reply.send(Ok(()));
+                        } else {
+                            pending_input_open = Some(reply);
+                            last_lane_open_at = Instant::now();
+                        }
                     }
                     Some(SlnpCmd::SendInput(data)) => {
                         let msg_id = input_tx.next_msg_id as u64;
@@ -1353,6 +1360,9 @@ pub async fn connect_slnp_over_udp(
                         PKT_LANE_OPEN => {
                             if hdr.lane_id == LANE_INPUT {
                                 peer_input_open = true;
+                                if let Some(reply) = pending_input_open.take() {
+                                    let _ = reply.send(Ok(()));
+                                }
                             }
                             let ack = SlnpHeader {
                                 pkt_type: PKT_LANE_OPEN_ACK,
@@ -1369,6 +1379,9 @@ pub async fn connect_slnp_over_udp(
                         PKT_LANE_OPEN_ACK => {
                             if hdr.lane_id == LANE_INPUT {
                                 peer_input_open = true;
+                                if let Some(reply) = pending_input_open.take() {
+                                    let _ = reply.send(Ok(()));
+                                }
                             }
                         }
                         PKT_PING => {
@@ -1578,6 +1591,23 @@ pub async fn connect_slnp_over_udp(
                             last_hello_at = now;
                         }
                         continue;
+                    }
+
+                    if pending_input_open.is_some()
+                        && now.duration_since(last_lane_open_at) >= Duration::from_millis(100)
+                    {
+                        let open_hdr = SlnpHeader {
+                            pkt_type: PKT_LANE_OPEN,
+                            lane_id: LANE_INPUT,
+                            flags: 0,
+                            seq: 0,
+                            msg_id: 0,
+                            frag_idx: 0,
+                            frag_cnt: 0,
+                            ts_us: now_us(epoch),
+                        };
+                        let _ = sock_engine.send(&open_hdr.encode_with_payload(&[])).await;
+                        last_lane_open_at = now;
                     }
 
                     // Periodic keepalive + RTT probe every 250ms.

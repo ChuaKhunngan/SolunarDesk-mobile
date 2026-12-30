@@ -281,7 +281,10 @@ pub struct TestDelayMsg {
 #[derive(Debug, Clone)]
 pub enum LoginResultMsg {
     Error(String),
-    PeerInfo(RemotePeerInfo),
+    PeerInfo {
+        info: RemotePeerInfo,
+        direct_input_key: Option<[u8; 32]>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -294,6 +297,10 @@ pub enum SessionInbound {
     AudioFrame(Vec<u8>),
     Clipboard(String),
     TestDelay(TestDelayMsg),
+    BackNotification {
+        privacy_state: u8,
+        block_input_state: u8,
+    },
     CloseReason(String),
     Ignored,
 }
@@ -328,6 +335,8 @@ pub fn encode_login_request(
     fps_mode: u32,
     max_bitrate_kbps: u32,
     disable_audio: bool,
+    lock_after_session_end: bool,
+    mute_remote_speakers: bool,
 ) -> Vec<u8> {
     let mut dec = WireWriter::new();
     dec.push_u32(1, 1); // ability_vp9
@@ -347,6 +356,9 @@ pub fn encode_login_request(
     if image_quality > 0 {
         opt.push_u32(1, image_quality);
     }
+    if lock_after_session_end {
+        opt.push_u32(2, 2); // lock_after_session_end = Yes
+    }
     opt.push_u32(3, 2); // show_remote_cursor = Yes
     if disable_audio {
         opt.push_u32(7, 2); // disable_audio = Yes
@@ -360,6 +372,9 @@ pub fn encode_login_request(
     }
     if max_bitrate_kbps > 0 {
         opt.push_u32(41, max_bitrate_kbps); // OPTION_MAX_BITRATE_KBPS_FIELD
+    }
+    if mute_remote_speakers {
+        opt.push_u32(42, 2); // OPTION_MUTE_REMOTE_SPEAKERS_FIELD = Yes
     }
     if scene_policy > 0 {
         opt.push_u32(44, scene_policy); // OPTION_SCENE_POLICY_FIELD
@@ -379,6 +394,7 @@ pub fn encode_login_request(
     }
     lr.push_string(11, version);
     lr.push_string(13, "Android");
+    lr.push_bool(20, true); // direct_input_lane
 
     let mut env = WireWriter::new();
     env.push_bytes(7, &lr.into_bytes());
@@ -480,6 +496,7 @@ pub fn encode_gamepad_payload(payload: &[u8; 16]) -> Vec<u8> {
     env.into_bytes()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn encode_option_message(
     image_quality: Option<u32>,
     custom_fps: Option<u32>,
@@ -487,10 +504,19 @@ pub fn encode_option_message(
     scene_policy: Option<u32>,
     fps_mode: Option<u32>,
     max_bitrate_kbps: Option<u32>,
+    lock_after_session_end: Option<bool>,
+    block_input: Option<bool>,
+    mute_remote_speakers: Option<bool>,
 ) -> Vec<u8> {
     let mut opt = WireWriter::new();
     if let Some(q) = image_quality {
         opt.push_u32(1, q);
+    }
+    if let Some(lock_end) = lock_after_session_end {
+        opt.push_u32(2, if lock_end { 2 } else { 1 });
+    }
+    if let Some(blk) = block_input {
+        opt.push_u32(5, if blk { 2 } else { 1 });
     }
     if let Some(mute) = disable_audio {
         opt.push_u32(7, if mute { 2 } else { 1 });
@@ -504,6 +530,9 @@ pub fn encode_option_message(
     if let Some(kbps) = max_bitrate_kbps {
         opt.push_u32(41, kbps);
     }
+    if let Some(mute_spk) = mute_remote_speakers {
+        opt.push_u32(42, if mute_spk { 2 } else { 1 });
+    }
     if let Some(scene) = scene_policy {
         opt.push_u32(44, scene);
         opt.push_u32(59, 1); // mobile: lowest latency (no ClientPhasePacer)
@@ -511,6 +540,28 @@ pub fn encode_option_message(
     }
     let mut misc = WireWriter::new();
     misc.push_message(7, &opt.into_bytes());
+
+    let mut env = WireWriter::new();
+    env.push_message(19, &misc.into_bytes());
+    env.into_bytes()
+}
+
+pub fn encode_toggle_privacy_mode(on: bool) -> Vec<u8> {
+    let mut tp = WireWriter::new();
+    // impl_key (field 1) left empty -> host auto-selects default privacy implementation
+    tp.push_bool(2, on);
+
+    let mut misc = WireWriter::new();
+    misc.push_message(33, &tp.into_bytes());
+
+    let mut env = WireWriter::new();
+    env.push_message(19, &misc.into_bytes());
+    env.into_bytes()
+}
+
+pub fn encode_restart_remote_device() -> Vec<u8> {
+    let mut misc = WireWriter::new();
+    misc.push_bool(14, true);
 
     let mut env = WireWriter::new();
     env.push_message(19, &misc.into_bytes());
@@ -687,24 +738,38 @@ fn decode_login_response(
     secured: bool,
 ) -> Option<LoginResultMsg> {
     let mut r = WireReader::new(bytes);
+    let mut err: Option<String> = None;
+    let mut peer_info: Option<RemotePeerInfo> = None;
+    let mut direct_input_key: Option<[u8; 32]> = None;
     while let Some((f, wt)) = r.read_tag() {
         match (f, wt) {
             (1, WIRE_LEN) => {
-                let err = String::from_utf8_lossy(r.read_bytes()?).into_owned();
-                return Some(LoginResultMsg::Error(err));
+                err = Some(String::from_utf8_lossy(r.read_bytes()?).into_owned());
             }
             (2, WIRE_LEN) => {
                 let pi_bytes = r.read_bytes()?;
-                return Some(LoginResultMsg::PeerInfo(decode_peer_info(
-                    pi_bytes, transport, secured,
-                )));
+                peer_info = Some(decode_peer_info(pi_bytes, transport, secured));
+            }
+            (6, WIRE_LEN) => {
+                let raw = r.read_bytes()?;
+                if raw.len() == 32 {
+                    let mut key = [0u8; 32];
+                    key.copy_from_slice(raw);
+                    direct_input_key = Some(key);
+                }
             }
             _ => {
                 r.skip_field(wt)?;
             }
         }
     }
-    None
+    if let Some(e) = err {
+        return Some(LoginResultMsg::Error(e));
+    }
+    peer_info.map(|info| LoginResultMsg::PeerInfo {
+        info,
+        direct_input_key,
+    })
 }
 
 fn decode_peer_info(bytes: &[u8], transport: TransportKind, secured: bool) -> RemotePeerInfo {
@@ -928,6 +993,25 @@ fn decode_misc(bytes: &[u8]) -> Option<SessionInbound> {
                 let reason = String::from_utf8_lossy(r.read_bytes()?).into_owned();
                 return Some(SessionInbound::CloseReason(reason));
             }
+            (13, WIRE_LEN) => {
+                let bn = r.read_bytes()?;
+                let mut br = WireReader::new(bn);
+                let mut privacy_state = 0u8;
+                let mut block_input_state = 0u8;
+                while let Some((bf, bwt)) = br.read_tag() {
+                    match (bf, bwt) {
+                        (1, WIRE_VARINT) => privacy_state = br.read_varint()? as u8,
+                        (2, WIRE_VARINT) => block_input_state = br.read_varint()? as u8,
+                        _ => br.skip_field(bwt)?,
+                    }
+                }
+                if privacy_state != 0 || block_input_state != 0 {
+                    return Some(SessionInbound::BackNotification {
+                        privacy_state,
+                        block_input_state,
+                    });
+                }
+            }
             _ => {
                 r.skip_field(wt)?;
             }
@@ -963,9 +1047,96 @@ mod tests {
 
     #[test]
     fn option_message_encodes_misc_wrapper() {
-        let encoded = encode_option_message(Some(4), Some(120), Some(true), Some(4), Some(2), Some(50_000));
+        let encoded = encode_option_message(
+            Some(4),
+            Some(120),
+            Some(true),
+            Some(4),
+            Some(2),
+            Some(50_000),
+            Some(true),
+            Some(true),
+            Some(true),
+        );
         assert!(!encoded.is_empty());
         assert_eq!(encoded[0], (19 << 3) | 2);
+    }
+
+    #[test]
+    fn privacy_mode_and_restart_encode_misc_envelope() {
+        let on_bytes = encode_toggle_privacy_mode(true);
+        let off_bytes = encode_toggle_privacy_mode(false);
+        let restart_bytes = encode_restart_remote_device();
+        assert_eq!(on_bytes[0], (19 << 3) | 2);
+        assert_eq!(off_bytes[0], (19 << 3) | 2);
+        assert_eq!(restart_bytes[0], (19 << 3) | 2);
+        assert!(on_bytes.len() > off_bytes.len());
+    }
+
+    #[test]
+    fn back_notification_decodes_privacy_and_block_states() {
+        let mut bn = WireWriter::new();
+        bn.push_u32(1, 4); // PrvOnSucceeded
+        let mut misc = WireWriter::new();
+        misc.push_message(13, &bn.into_bytes());
+        let mut env = WireWriter::new();
+        env.push_message(19, &misc.into_bytes());
+        let decoded = decode_session_message(&env.into_bytes(), TransportKind::DirectUdpKcp, true);
+        assert!(matches!(
+            decoded,
+            Some(SessionInbound::BackNotification { privacy_state: 4, block_input_state: 0 })
+        ));
+    }
+
+    #[test]
+    fn login_request_sets_direct_input_lane_and_response_decodes_direct_input_key() {
+        let req = encode_login_request(
+            "123456789",
+            &[1, 2, 3],
+            "mob",
+            "Android",
+            42,
+            "0.9.1",
+            VideoCodec::H264,
+            60,
+            3,
+            1,
+            1,
+            12_000,
+            false,
+            false,
+            false,
+        );
+        let mut env = WireReader::new(&req);
+        let (7, WIRE_LEN) = env.read_tag().unwrap() else { panic!("expected LoginRequest") };
+        let lr_raw = env.read_bytes().unwrap();
+        let mut lr = WireReader::new(lr_raw);
+        let mut has_direct_input_lane = false;
+        while let Some((f, wt)) = lr.read_tag() {
+            if f == 20 && wt == WIRE_VARINT {
+                has_direct_input_lane = lr.read_varint().unwrap() != 0;
+            } else {
+                lr.skip_field(wt).unwrap();
+            }
+        }
+        assert!(has_direct_input_lane);
+
+        let mut pi = WireWriter::new();
+        pi.push_string(2, "win-pc");
+        let mut resp = WireWriter::new();
+        resp.push_bytes(2, &pi.into_bytes());
+        let expected_key = [0xABu8; 32];
+        resp.push_bytes(6, &expected_key);
+        let mut resp_env = WireWriter::new();
+        resp_env.push_bytes(8, &resp.into_bytes());
+        let decoded = decode_session_message(&resp_env.into_bytes(), TransportKind::DirectUdpKcp, true);
+        match decoded {
+            Some(SessionInbound::LoginResponse(LoginResultMsg::PeerInfo { info, direct_input_key })) => {
+                assert_eq!(info.hostname, "win-pc");
+                assert_eq!(direct_input_key, Some(expected_key));
+            }
+            other => panic!("unexpected login response: {other:?}"),
+        }
     }
 }
 

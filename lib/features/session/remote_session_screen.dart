@@ -51,6 +51,12 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
   KeyboardDeckMode? _keyboardMode;
   bool _muted = false;
   bool _fillScreen = false;
+  bool _privacyMode = false;
+  bool _lockAfterEnd = false;
+  bool _blockRemoteInput = false;
+  bool _muteRemoteSpeakers = false;
+  bool _viewOnly = false;
+  bool _autoPrivacyApplied = false;
   bool _peerMetaSynced = false;
   String _remotePlatform = '';
 
@@ -104,6 +110,8 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
     _touchMode = settings.touchMode;
     _showHud = settings.showHudByDefault;
     _muted = settings.muteAudioByDefault;
+    _lockAfterEnd = settings.lockAfterSessionEnd;
+    _muteRemoteSpeakers = settings.muteRemoteSpeakers;
     if (_muted) {
       AudioPlayerBridge.setMuted(true);
     }
@@ -136,6 +144,9 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
   void _openNativeSession() {
     final settings = ref.read(viewerSettingsProvider);
     _peerMetaSynced = false;
+    _autoPrivacyApplied = false;
+    _privacyMode = false;
+    _blockRemoteInput = false;
     _sessionHandle = MobileCoreBridge.instance.openSession(
       target: widget.target,
       password: _password,
@@ -145,9 +156,15 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
       preferredCodec: _preferredCodec,
     );
     if (_sessionHandle != 0) {
-      VideoSurfaceBridge.setActiveSessionHandle(_sessionHandle);
+      VideoSurfaceBridge.setActiveSessionHandle(_viewOnly ? 0 : _sessionHandle);
       if (_muted) {
         MobileCoreBridge.instance.setAudioMuted(_sessionHandle, true);
+      }
+      if (_lockAfterEnd) {
+        MobileCoreBridge.instance.setLockAfterEnd(_sessionHandle, true);
+      }
+      if (_muteRemoteSpeakers) {
+        MobileCoreBridge.instance.setMuteRemoteSpeakers(_sessionHandle, true);
       }
       final tid = _textureId;
       if (tid != null) {
@@ -456,6 +473,13 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
         Clipboard.setData(ClipboardData(text: remoteClip));
         _showTransientToast('已同步远程剪贴板');
       }
+      if (!_autoPrivacyApplied) {
+        _autoPrivacyApplied = true;
+        if (ref.read(viewerSettingsProvider).autoPrivacyMode) {
+          MobileCoreBridge.instance.setPrivacyMode(_sessionHandle, true);
+        }
+      }
+      _drainBackNotices();
     } else if (snap.phase == 5 &&
         _receivedVideo &&
         !_isAuthRejection(snap.lastError) &&
@@ -516,6 +540,47 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
     MobileCoreBridge.instance.refreshVideo(_sessionHandle);
   }
 
+  void _drainBackNotices() {
+    if (_sessionHandle == 0 || !mounted) return;
+    final s = AppStringsScope.of(context);
+    for (var i = 0; i < 4; i++) {
+      final code = MobileCoreBridge.instance.pollNotice(_sessionHandle);
+      if (code == null) break;
+      switch (code) {
+        case 'prv_on':
+          setState(() => _privacyMode = true);
+          _showTransientToast(s.t('notice_prv_on'));
+        case 'prv_off':
+          setState(() => _privacyMode = false);
+          _showTransientToast(s.t('notice_prv_off'));
+        case 'prv_off_peer':
+          setState(() => _privacyMode = false);
+          _showTransientToast(s.t('notice_prv_off_peer'));
+        case 'prv_unsupported':
+          setState(() => _privacyMode = false);
+          _showTransientToast(s.t('notice_prv_unsupported'));
+        case 'prv_denied':
+          setState(() => _privacyMode = false);
+          _showTransientToast(s.t('notice_prv_denied'));
+        case 'prv_other':
+          setState(() => _privacyMode = false);
+          _showTransientToast(s.t('notice_prv_other'));
+        case 'prv_failed':
+        case 'prv_off_failed':
+          _showTransientToast(s.t('notice_prv_failed'));
+        case 'blk_on':
+          setState(() => _blockRemoteInput = true);
+          _showTransientToast(s.t('notice_blk_on'));
+        case 'blk_off':
+          setState(() => _blockRemoteInput = false);
+          _showTransientToast(s.t('notice_blk_off'));
+        case 'blk_failed':
+        case 'blk_off_failed':
+          _showTransientToast(s.t('notice_blk_failed'));
+      }
+    }
+  }
+
   void _toggleMute() {
     final next = !_muted;
     setState(() => _muted = next);
@@ -523,7 +588,113 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
     MobileCoreBridge.instance.setAudioMuted(_sessionHandle, next);
   }
 
+  void _togglePrivacyMode() {
+    if (_sessionHandle == 0) return;
+    final next = !_privacyMode;
+    setState(() => _privacyMode = next);
+    MobileCoreBridge.instance.setPrivacyMode(_sessionHandle, next);
+  }
+
+  void _toggleLockAfterEnd() {
+    final next = !_lockAfterEnd;
+    setState(() => _lockAfterEnd = next);
+    if (_sessionHandle != 0) {
+      MobileCoreBridge.instance.setLockAfterEnd(_sessionHandle, next);
+    }
+    final s = AppStringsScope.of(context);
+    _showTransientToast(
+      next ? s.t('notice_lock_end_on') : s.t('notice_lock_end_off'),
+    );
+  }
+
+  void _toggleBlockRemoteInput() {
+    if (_sessionHandle == 0) return;
+    final next = !_blockRemoteInput;
+    setState(() => _blockRemoteInput = next);
+    MobileCoreBridge.instance.setBlockInput(_sessionHandle, next);
+  }
+
+  void _toggleMuteRemoteSpeakers() {
+    final next = !_muteRemoteSpeakers;
+    setState(() => _muteRemoteSpeakers = next);
+    if (_sessionHandle != 0) {
+      MobileCoreBridge.instance.setMuteRemoteSpeakers(_sessionHandle, next);
+    }
+    final s = AppStringsScope.of(context);
+    _showTransientToast(
+      next ? s.t('notice_remote_mute_on') : s.t('notice_remote_mute_off'),
+    );
+  }
+
+  void _toggleViewOnly() {
+    final next = !_viewOnly;
+    setState(() {
+      _viewOnly = next;
+      if (next) {
+        _keyboardMode = null;
+        _overlayPreset = ControlOverlayPreset.off;
+        _editOverlay = false;
+      }
+    });
+    VideoSurfaceBridge.setActiveSessionHandle(next ? 0 : _sessionHandle);
+    final s = AppStringsScope.of(context);
+    _showTransientToast(
+      next ? s.t('notice_view_only_on') : s.t('notice_view_only_off'),
+    );
+  }
+
+  void _sendSpecialControlKey(int keyCode, String toastKey) {
+    if (_sessionHandle == 0) return;
+    HapticFeedback.mediumImpact();
+    MobileCoreBridge.instance.sendKey(
+      _sessionHandle,
+      keyCode: keyCode,
+      pressed: true,
+    );
+    MobileCoreBridge.instance.sendKey(
+      _sessionHandle,
+      keyCode: keyCode,
+      pressed: false,
+    );
+    setState(() => _dockExpanded = false);
+    _showTransientToast(AppStringsScope.of(context).t(toastKey));
+  }
+
+  Future<void> _confirmRestartRemote() async {
+    if (_sessionHandle == 0) return;
+    final s = AppStringsScope.of(context);
+    setState(() => _dockExpanded = false);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(s.t('restart_confirm_title')),
+        content: Text(s.t('restart_confirm_body')),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(s.t('cancel')),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFFD93848),
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(s.t('restart_confirm_action')),
+          ),
+        ],
+      ),
+    );
+    if (ok == true && mounted && _sessionHandle != 0) {
+      MobileCoreBridge.instance.restartRemoteDevice(_sessionHandle);
+      _showTransientToast(s.t('notice_restart_sent'));
+    }
+  }
+
   void _togglePcKeyboard() {
+    if (_viewOnly) {
+      _showTransientToast(AppStringsScope.of(context).t('notice_view_only_on'));
+      return;
+    }
     setState(() {
       _keyboardMode = _keyboardMode == null ? KeyboardDeckMode.pc : null;
     });
@@ -600,16 +771,18 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
             cursorNorm: _cursorNorm,
             contentAspectRatio: contentAr,
             zoomNotifier: _zoomNotifier,
-            showCursor: _receivedVideo,
+            showCursor: _receivedVideo && !_viewOnly,
             fillScreen: _fillScreen,
+            readOnly: _viewOnly,
             onCursorChanged: (next) => setState(() => _cursorNorm = next),
-            onThreeFingerTap: _togglePcKeyboard,
+            onThreeFingerTap: _viewOnly ? null : _togglePcKeyboard,
             onPointerAction: ({
               required double normX,
               required double normY,
               int buttons = 0,
               int wheelY = 0,
             }) {
+              if (_viewOnly) return;
               MobileCoreBridge.instance.sendPointer(
                 _sessionHandle,
                 normX: normX,
@@ -736,34 +909,35 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
                   ),
           ),
 
-          VirtualGamepadOverlay(
-            preset: _overlayPreset,
-            editMode: _editOverlay,
-            opacity: settings.overlayOpacity,
-            resetVersion: _overlayResetVersion,
-            onKeyChanged: (code, pressed) {
-              MobileCoreBridge.instance.sendKey(
-                _sessionHandle,
-                keyCode: code,
-                pressed: pressed,
-              );
-            },
-            onMouseButtonChanged: (mask, pressed) {
-              MobileCoreBridge.instance.sendPointer(
-                _sessionHandle,
-                normX: _cursorNorm.dx,
-                normY: _cursorNorm.dy,
-                buttons: pressed ? mask : 0,
-              );
-            },
-            onLeftStickChanged: (lx, ly) {
-              MobileCoreBridge.instance.sendGamepad(
-                _sessionHandle,
-                lx: lx,
-                ly: ly,
-              );
-            },
-          ),
+          if (!_viewOnly)
+            VirtualGamepadOverlay(
+              preset: _overlayPreset,
+              editMode: _editOverlay,
+              opacity: settings.overlayOpacity,
+              resetVersion: _overlayResetVersion,
+              onKeyChanged: (code, pressed) {
+                MobileCoreBridge.instance.sendKey(
+                  _sessionHandle,
+                  keyCode: code,
+                  pressed: pressed,
+                );
+              },
+              onMouseButtonChanged: (mask, pressed) {
+                MobileCoreBridge.instance.sendPointer(
+                  _sessionHandle,
+                  normX: _cursorNorm.dx,
+                  normY: _cursorNorm.dy,
+                  buttons: pressed ? mask : 0,
+                );
+              },
+              onLeftStickChanged: (lx, ly) {
+                MobileCoreBridge.instance.sendGamepad(
+                  _sessionHandle,
+                  lx: lx,
+                  ly: ly,
+                );
+              },
+            ),
 
           if (_showHud && t != null)
             Positioned(
@@ -809,6 +983,60 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
                               ),
                             ),
                           ),
+                          if (_privacyMode) ...[
+                            const SizedBox(width: 6),
+                            GestureDetector(
+                              onTap: _togglePrivacyMode,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF281D47),
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(
+                                    color: const Color(0xFF6E6BFF),
+                                  ),
+                                ),
+                                child: Text(
+                                  s.t('badge_privacy'),
+                                  style: const TextStyle(
+                                    color: Color(0xFFD5D4FF),
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                          if (_viewOnly) ...[
+                            const SizedBox(width: 6),
+                            GestureDetector(
+                              onTap: _toggleViewOnly,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF3A2710),
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(
+                                    color: const Color(0xFFD97706),
+                                  ),
+                                ),
+                                child: Text(
+                                  s.t('badge_view_only'),
+                                  style: const TextStyle(
+                                    color: Color(0xFFFCD34D),
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                           const SizedBox(width: 8),
                           Text(
                             '$_activeCodecLabel · '
@@ -1072,6 +1300,11 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
             isLandscape:
                 MediaQuery.orientationOf(context) == Orientation.landscape,
             fillScreen: _fillScreen,
+            privacyMode: _privacyMode,
+            lockAfterEnd: _lockAfterEnd,
+            blockRemoteInput: _blockRemoteInput,
+            muteRemoteSpeakers: _muteRemoteSpeakers,
+            viewOnly: _viewOnly,
             onSceneChanged: _changeScene,
             onTouchModeChanged: (m) => setState(() => _touchMode = m),
             onOverlayPresetChanged: (p) => setState(() {
@@ -1088,8 +1321,15 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
                 setState(() => _editOverlay = !_editOverlay);
               }
             },
-            onSelectKeyboardMode: (mode) =>
-                setState(() => _keyboardMode = mode),
+            onSelectKeyboardMode: (mode) {
+              if (mode != null && _viewOnly) {
+                _showTransientToast(
+                  AppStringsScope.of(context).t('notice_view_only_on'),
+                );
+                return;
+              }
+              setState(() => _keyboardMode = mode);
+            },
             onToggleHud: () => setState(() => _showHud = !_showHud),
             onToggleMute: _toggleMute,
             onToggleOrientation: () {
@@ -1101,6 +1341,16 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
               _zoomNotifier.value = 1.0;
               setState(() => _fillScreen = !_fillScreen);
             },
+            onTogglePrivacyMode: _togglePrivacyMode,
+            onToggleLockAfterEnd: _toggleLockAfterEnd,
+            onToggleBlockRemoteInput: _toggleBlockRemoteInput,
+            onToggleMuteRemoteSpeakers: _toggleMuteRemoteSpeakers,
+            onToggleViewOnly: _toggleViewOnly,
+            onLockScreenNow: () =>
+                _sendSpecialControlKey(0xF101, 'notice_lock_sent'),
+            onSendCtrlAltDel: () =>
+                _sendSpecialControlKey(0xF100, 'notice_cad_sent'),
+            onRestartRemote: _confirmRestartRemote,
             onDisconnect: () => Navigator.of(context).pop(),
           ),
 
