@@ -582,6 +582,33 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
                               ),
                             ),
                           ),
+                          Padding(
+                            padding: const EdgeInsets.only(left: 6),
+                            child: GestureDetector(
+                              onTap: _togglePcKeyboard,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: _keyboardMode != null
+                                      ? const Color(0xFF6E6BFF)
+                                      : const Color(0xFF1D2240),
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(
+                                    color: const Color(0xFF6E6BFF)
+                                        .withValues(alpha: 0.45),
+                                  ),
+                                ),
+                                child: const Icon(
+                                  Icons.keyboard_outlined,
+                                  size: 13,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                          ),
                           ValueListenableBuilder<double>(
                             valueListenable: _zoomNotifier,
                             builder: (_, zoom, __) {

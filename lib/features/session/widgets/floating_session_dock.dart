@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -111,39 +112,45 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
   Widget build(BuildContext context) {
     final s = AppStringsScope.of(context);
     final screen = MediaQuery.sizeOf(context);
+    final pad = MediaQuery.paddingOf(context);
     const orbSize = 44.0;
-    const edgeMargin = 10.0;
-    final clampedTop =
-        _topOffset.clamp(12.0, (screen.height - orbSize - 24).clamp(12.0, 999.0)).toDouble();
+    const edgeMargin = 12.0;
 
-    final leftPos = _dragLeft ??
-        (_snappedRight ? screen.width - orbSize - edgeMargin : edgeMargin);
+    final minX = pad.left + edgeMargin;
+    final maxX =
+        math.max(minX, screen.width - pad.right - orbSize - edgeMargin);
+    final minY = pad.top + edgeMargin;
+    final maxY =
+        math.max(minY, screen.height - pad.bottom - orbSize - edgeMargin);
 
-    return Stack(
-      children: [
-        if (_expanded)
-          Positioned.fill(
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: _toggleExpanded,
-              child: Container(color: Colors.black.withValues(alpha: 0.25)),
+    final clampedTop = _topOffset.clamp(minY, maxY).toDouble();
+    final leftPos = (_dragLeft ?? (_snappedRight ? maxX : minX))
+        .clamp(minX, maxX)
+        .toDouble();
+
+    return Positioned.fill(
+      child: Stack(
+        children: [
+          if (_expanded)
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _toggleExpanded,
+                child: Container(color: Colors.black.withValues(alpha: 0.25)),
+              ),
             ),
-          ),
 
-        // Edge-snapping floating orb
-        AnimatedPositioned(
-          duration:
-              _dragLeft != null ? Duration.zero : const Duration(milliseconds: 220),
-          curve: Curves.easeOutCubic,
-          left: leftPos
-              .clamp(
-                  edgeMargin, (screen.width - orbSize - edgeMargin).clamp(edgeMargin, 999.0))
-              .toDouble(),
-          top: clampedTop,
-          child: SafeArea(
+          // Edge-snapping floating orb (strictly inside landscape/portrait safe bounds)
+          AnimatedPositioned(
+            duration: _dragLeft != null
+                ? Duration.zero
+                : const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+            left: leftPos,
+            top: clampedTop,
             child: AnimatedOpacity(
               duration: const Duration(milliseconds: 280),
-              opacity: (_idle && !_expanded) ? 0.52 : 1.0,
+              opacity: (_idle && !_expanded) ? 0.78 : 1.0,
               child: GestureDetector(
                 onPanStart: (_) {
                   _idleTimer?.cancel();
@@ -155,15 +162,18 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
                 onPanUpdate: (d) {
                   setState(() {
                     _dragLeft = ((_dragLeft ?? leftPos) + d.delta.dx)
-                        .clamp(edgeMargin, screen.width - orbSize - edgeMargin);
+                        .clamp(minX, maxX)
+                        .toDouble();
                     _topOffset = (_topOffset + d.delta.dy)
-                        .clamp(12.0, screen.height - orbSize - 24);
+                        .clamp(minY, maxY)
+                        .toDouble();
                   });
                 },
                 onPanEnd: (_) {
                   final currentX = _dragLeft ?? leftPos;
                   setState(() {
-                    _snappedRight = (currentX + orbSize * 0.5) >= screen.width * 0.5;
+                    _snappedRight =
+                        (currentX + orbSize * 0.5) >= screen.width * 0.5;
                     _dragLeft = null;
                   });
                   _armIdleTimer();
@@ -177,7 +187,7 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
                       height: orbSize,
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
-                        color: const Color(0xD8111622),
+                        color: const Color(0xE0111622),
                         border: Border.all(
                           color: _expanded
                               ? const Color(0xFF9B98FF)
@@ -186,7 +196,8 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
                         ),
                         boxShadow: [
                           BoxShadow(
-                            color: const Color(0xFF6E6BFF).withValues(alpha: 0.35),
+                            color:
+                                const Color(0xFF6E6BFF).withValues(alpha: 0.35),
                             blurRadius: 12,
                           ),
                         ],
@@ -202,16 +213,14 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
               ),
             ),
           ),
-        ),
 
-        // Expanded UU-style Quick Control Sheet
-        if (_expanded)
-          Positioned(
-            right: _snappedRight ? 12 : null,
-            left: _snappedRight ? null : 12,
-            top: 12,
-            bottom: 12,
-            child: SafeArea(
+          // Expanded UU-style Quick Control Sheet
+          if (_expanded)
+            Positioned(
+              right: _snappedRight ? pad.right + 12 : null,
+              left: _snappedRight ? null : pad.left + 12,
+              top: pad.top + 10,
+              bottom: pad.bottom + 10,
               child: Align(
                 alignment:
                     _snappedRight ? Alignment.centerRight : Alignment.centerLeft,
@@ -222,7 +231,10 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
                     child: Container(
                       width: 316,
                       constraints: BoxConstraints(
-                        maxHeight: screen.height - 32,
+                        maxHeight: math.max(
+                          180.0,
+                          screen.height - pad.top - pad.bottom - 20,
+                        ),
                       ),
                       padding: const EdgeInsets.all(14),
                       decoration: BoxDecoration(
@@ -278,15 +290,15 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
                                 _actionTile(
                                   icon: Icons.keyboard_outlined,
                                   label: s.t('kb_pc'),
-                                  active:
-                                      widget.keyboardMode == KeyboardDeckMode.pc,
+                                  active: widget.keyboardMode ==
+                                      KeyboardDeckMode.pc,
                                   onTap: () => _openKb(KeyboardDeckMode.pc),
                                 ),
                                 _actionTile(
                                   icon: Icons.translate_rounded,
                                   label: s.t('kb_ime'),
-                                  active:
-                                      widget.keyboardMode == KeyboardDeckMode.ime,
+                                  active: widget.keyboardMode ==
+                                      KeyboardDeckMode.ime,
                                   onTap: () => _openKb(KeyboardDeckMode.ime),
                                 ),
                                 _actionTile(
@@ -462,8 +474,8 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
                 ),
               ),
             ),
-          ),
-      ],
+        ],
+      ),
     );
   }
 
