@@ -47,6 +47,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   bool _showSoftKeyboard = false;
   bool _muted = false;
   bool _isLandscape = true;
+  bool _fillScreen = false;
   bool _peerMetaSynced = false;
 
   int? _textureId;
@@ -370,10 +371,15 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
               );
             },
             child: _textureId != null && _receivedVideo
-                ? Center(
-                    child: AspectRatio(
-                      aspectRatio: contentAr,
-                      child: Texture(textureId: _textureId!),
+                ? SizedBox.expand(
+                    child: FittedBox(
+                      fit: _fillScreen ? BoxFit.cover : BoxFit.contain,
+                      alignment: Alignment.center,
+                      child: SizedBox(
+                        width: _surfaceWidth.toDouble(),
+                        height: _surfaceHeight.toDouble(),
+                        child: Texture(textureId: _textureId!),
+                      ),
                     ),
                   )
                 : Container(
@@ -583,12 +589,45 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
                               ),
                             ),
                           ],
+                          Padding(
+                            padding: const EdgeInsets.only(left: 8),
+                            child: GestureDetector(
+                              onTap: () {
+                                _zoomNotifier.value = 1.0;
+                                setState(() => _fillScreen = !_fillScreen);
+                              },
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: _fillScreen
+                                      ? const Color(0xFF6E6BFF)
+                                      : const Color(0xFF1D2240),
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(
+                                    color: const Color(0xFF6E6BFF)
+                                        .withValues(alpha: 0.45),
+                                  ),
+                                ),
+                                child: Text(
+                                  _fillScreen ? 'FILL' : 'FIT',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
                           ValueListenableBuilder<double>(
                             valueListenable: _zoomNotifier,
                             builder: (_, zoom, __) {
                               if (zoom <= 1.03) return const SizedBox.shrink();
                               return Padding(
-                                padding: const EdgeInsets.only(left: 8),
+                                padding: const EdgeInsets.only(left: 6),
                                 child: GestureDetector(
                                   onTap: () => _zoomNotifier.value = 1.0,
                                   child: Container(

@@ -10,8 +10,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Zero-copy hardware video decoder pipeline for modern Android (API 31+):
- * Encoded H.265 / H.264 / AV1 NAL units -> MediaCodec (KEY_LOW_LATENCY=1) ->
- * Surface -> FlutterTexture (SurfaceTexture).
+ * Encoded H.265 / H.264 / AV1 NAL units -> MediaCodec -> Surface -> FlutterTexture.
  */
 class VideoDecoderRegistry(private val textureRegistry: TextureRegistry) {
     private val decoders = ConcurrentHashMap<Long, HardwareSurfaceDecoder>()
@@ -53,6 +52,7 @@ private class HardwareSurfaceDecoder(
 ) {
     companion object {
         private const val TAG = "SolunarVideo"
+        private const val MAX_INPUT_BYTES = 4 * 1024 * 1024
     }
 
     private var codec: MediaCodec? = null
@@ -76,38 +76,56 @@ private class HardwareSurfaceDecoder(
         awaitingKeyFrame = true
         renderedFrames = 0L
 
-        val surfaceTexture = textureEntry.surfaceTexture()
-        surfaceTexture.setDefaultBufferSize(currentWidth, currentHeight)
-        val surface = Surface(surfaceTexture)
+        val surface = Surface(textureEntry.surfaceTexture())
         outputSurface = surface
 
-        val format = MediaFormat.createVideoFormat(mimeType, currentWidth, currentHeight).apply {
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
-            setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+        // Try low-latency configuration first; if a software/vendor codec rejects
+        // 4K+ or low-latency keys, fall back to a safe 1920x1080 adaptive setup
+        // (MediaCodec dynamically adapts to the in-band SPS/VPS dimensions).
+        val attempts = listOf(
+            Triple(currentWidth, currentHeight, true),
+            Triple(1920, 1080, false),
+        )
+        for ((w, h, lowLatency) in attempts) {
+            var candidate: MediaCodec? = null
+            try {
+                val format = MediaFormat.createVideoFormat(mimeType, w, h).apply {
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_BYTES)
+                    if (lowLatency) {
+                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                        setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    }
+                }
+                candidate = MediaCodec.createDecoderByType(mimeType)
+                candidate.configure(format, surface, null, 0)
+                candidate.start()
+                codec = candidate
+                Log.i(
+                    TAG,
+                    "Configured $mimeType (${candidate.name}) ${w}x${h} lowLatency=$lowLatency",
+                )
+                return
+            } catch (e: Throwable) {
+                Log.w(
+                    TAG,
+                    "Configure attempt ${w}x${h} lowLatency=$lowLatency failed: ${e.message}",
+                )
+                try {
+                    candidate?.release()
+                } catch (_: Throwable) {
+                }
+            }
         }
-
-        val mediaCodec = MediaCodec.createDecoderByType(mimeType)
-        mediaCodec.configure(format, surface, null, 0)
-        mediaCodec.start()
-        codec = mediaCodec
-        Log.i(TAG, "Configured $mimeType (${mediaCodec.name}) ${currentWidth}x${currentHeight}")
+        Log.e(TAG, "All MediaCodec configure attempts failed for $mimeType")
     }
 
     @Synchronized
     fun resize(width: Int, height: Int) {
-        val w = width.coerceAtLeast(320)
-        val h = height.coerceAtLeast(240)
-        currentWidth = w
-        currentHeight = h
-        // Update SurfaceTexture buffer bounds WITHOUT tearing down the running
-        // MediaCodec (H.265/H.264 decoders handle in-band SPS/VPS resolution changes
-        // seamlessly; tearing down here would drop all P-frames until the next IDR).
-        try {
-            textureEntry.surfaceTexture().setDefaultBufferSize(w, h)
-        } catch (e: Throwable) {
-            Log.w(TAG, "setDefaultBufferSize failed: ${e.message}")
-        }
+        currentWidth = width.coerceAtLeast(320)
+        currentHeight = height.coerceAtLeast(240)
+        // Do NOT touch SurfaceTexture.setDefaultBufferSize() or tear down MediaCodec
+        // while MediaCodec owns the Surface producer; MediaCodec automatically updates
+        // Surface buffer dimensions from the in-band SPS/VPS headers.
     }
 
     @Synchronized
@@ -118,9 +136,12 @@ private class HardwareSurfaceDecoder(
         if (awaitingKeyFrame && !isKeyFrame) {
             return false
         }
+        if (codec == null) {
+            configure(currentWidth, currentHeight)
+        }
         val mediaCodec = codec ?: return false
         return try {
-            val inputIndex = mediaCodec.dequeueInputBuffer(4_000)
+            val inputIndex = mediaCodec.dequeueInputBuffer(8_000)
             if (inputIndex >= 0) {
                 val inputBuffer: ByteBuffer? = mediaCodec.getInputBuffer(inputIndex)
                 if (inputBuffer != null && inputBuffer.capacity() >= payload.size) {
@@ -132,6 +153,10 @@ private class HardwareSurfaceDecoder(
                         awaitingKeyFrame = false
                     }
                 } else {
+                    Log.w(
+                        TAG,
+                        "Input buffer too small (${inputBuffer?.capacity()} < ${payload.size})",
+                    )
                     mediaCodec.queueInputBuffer(inputIndex, 0, 0, 0L, 0)
                 }
             }
@@ -144,7 +169,7 @@ private class HardwareSurfaceDecoder(
             val cached = lastKeyFramePayload
             if (cached != null && !isKeyFrame) {
                 try {
-                    val idx = codec?.dequeueInputBuffer(4_000) ?: -1
+                    val idx = codec?.dequeueInputBuffer(8_000) ?: -1
                     if (idx >= 0) {
                         val buf = codec?.getInputBuffer(idx)
                         if (buf != null && buf.capacity() >= cached.size) {
