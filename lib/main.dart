@@ -54,9 +54,8 @@ class _RootShellState extends State<_RootShell> {
   DateTime? _lastBackPress;
 
   void _handleRootBack() {
-    final primaryFocus = FocusManager.instance.primaryFocus;
-    if (primaryFocus != null && primaryFocus.hasPrimaryFocus) {
-      primaryFocus.unfocus();
+    if (MediaQuery.viewInsetsOf(context).bottom > 0) {
+      FocusManager.instance.primaryFocus?.unfocus();
       SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
       return;
     }
