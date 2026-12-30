@@ -3,6 +3,7 @@
 use crate::addr_mangle::decode_mangled_addr;
 use crate::framing::ProtocolTcpStream;
 use crate::kcp_transport::{KcpSessionGuard, KcpSiblingHandle};
+use crate::slnp_transport::{SlnpInputHandle, SlnpSessionGuard};
 use crate::kernel::{
     ProtocolConfig, TransportKind, DEFAULT_DIRECT_PORT, DEFAULT_RELAY_PORT, DEFAULT_RENDEZVOUS_PORT,
 };
@@ -48,6 +49,8 @@ pub struct EstablishedTransport {
     pub peer_ed25519_pk: Option<[u8; 32]>,
     pub kcp_guard: Option<KcpSessionGuard>,
     pub kcp_sibling: Option<KcpSiblingHandle>,
+    pub slnp_guard: Option<SlnpSessionGuard>,
+    pub slnp_input: Option<SlnpInputHandle>,
 }
 
 fn is_direct_host(target: &str) -> bool {
@@ -317,6 +320,8 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
             peer_ed25519_pk: None,
             kcp_guard: None,
             kcp_sibling: None,
+            slnp_guard: None,
+            slnp_input: None,
         });
     }
 
@@ -391,6 +396,8 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
                     peer_ed25519_pk: None,
                     kcp_guard: None,
                     kcp_sibling: None,
+                    slnp_guard: None,
+                    slnp_input: None,
                 });
             }
             RendezvousInbound::PunchHoleResponse(ph) => {
@@ -436,6 +443,8 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
                                     peer_ed25519_pk: None,
                                     kcp_guard: None,
                                     kcp_sibling: None,
+                                    slnp_guard: None,
+                                    slnp_input: None,
                                 });
                             }
                         }
@@ -457,6 +466,8 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
                     peer_ed25519_pk: None,
                     kcp_guard: None,
                     kcp_sibling: None,
+                    slnp_guard: None,
+                    slnp_input: None,
                 });
             }
             _ => {}

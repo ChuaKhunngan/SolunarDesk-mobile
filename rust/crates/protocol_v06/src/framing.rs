@@ -279,6 +279,13 @@ pub struct ProtocolWriter {
 }
 
 impl ProtocolWriter {
+    pub fn from_raw_writer(writer: Box<dyn AsyncWrite + Unpin + Send>) -> Self {
+        Self {
+            writer,
+            cipher: None,
+        }
+    }
+
     pub async fn send_frame(&mut self, payload: &[u8]) -> Result<(), FramingError> {
         write_framed(&mut self.writer, self.cipher.as_mut(), payload).await
     }
@@ -311,6 +318,16 @@ impl ProtocolStream {
     }
 
     pub fn from_kcp(stream: kcp_sys::stream::KcpStream, local_addr: SocketAddr) -> Self {
+        let (r, w) = tokio::io::split(stream);
+        Self {
+            reader: Box::new(r),
+            writer: Box::new(w),
+            local_addr,
+            cipher: None,
+        }
+    }
+
+    pub fn from_duplex(stream: tokio::io::DuplexStream, local_addr: SocketAddr) -> Self {
         let (r, w) = tokio::io::split(stream);
         Self {
             reader: Box::new(r),

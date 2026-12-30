@@ -30,7 +30,7 @@ pub struct NativeAudioFrame {
 
 #[no_mangle]
 pub extern "C" fn sm_core_version() -> u32 {
-    0x0008_0000 // v0.8.0 (RFC 5389 STUN + UDP hole punch + KCP-over-UDP + encrypted input lane)
+    0x0009_0000 // v0.9.0 (SLNP v2.0 + FIPS 203 PQC X25519+ML-KEM-768 + RLNC FEC + LANE_INPUT)
 }
 
 /// Opens a viewer session and returns a non-zero session handle (0 on invalid input).

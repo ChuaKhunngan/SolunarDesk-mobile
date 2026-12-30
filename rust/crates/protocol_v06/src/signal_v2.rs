@@ -63,7 +63,7 @@ const V2_REPLY_PLAIN_MAGIC: [u8; 4] = *b"SVR2";
 const V2_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const V2_REPLY_TIMEOUT: Duration = Duration::from_secs(8);
 const V2_DIRECT_TCP_TIMEOUT: Duration = Duration::from_millis(2400);
-const V2_KCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+const V2_SLNP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 const DIRECT_TCP_HEADSTART_DELAY: Duration = Duration::from_millis(250);
 const V2_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -1054,17 +1054,16 @@ async fn race_direct_tcp(candidates: &[String]) -> Option<ProtocolTcpStream> {
     None
 }
 
-async fn try_udp_kcp_direct(
+async fn try_udp_slnp_direct(
     prepared: crate::stun_punch::PreparedUdpPunch,
     udp_candidates: Vec<SocketAddr>,
     host_sign_pk: [u8; 32],
 ) -> Option<EstablishedTransport> {
     let win = crate::stun_punch::punch_udp_candidates(prepared, &udp_candidates).await?;
-    let (stream, guard, sibling) = crate::kcp_transport::connect_kcp_over_udp(
+    let (stream, slnp_guard, slnp_input) = crate::slnp_transport::connect_slnp_over_udp(
         win.socket,
         win.peer,
-        win.is_lan,
-        V2_KCP_HANDSHAKE_TIMEOUT,
+        V2_SLNP_HANDSHAKE_TIMEOUT,
     )
     .await
     .ok()?;
@@ -1073,8 +1072,10 @@ async fn try_udp_kcp_direct(
         transport: TransportKind::DirectUdpKcp,
         signed_id_pk: Vec::new(),
         peer_ed25519_pk: Some(host_sign_pk),
-        kcp_guard: Some(guard),
-        kcp_sibling: Some(sibling),
+        kcp_guard: None,
+        kcp_sibling: None,
+        slnp_guard: Some(slnp_guard),
+        slnp_input: Some(slnp_input),
     })
 }
 
@@ -1192,7 +1193,7 @@ pub async fn try_establish_signal_v2(
 
         match (prepared_udp, has_udp, has_tcp) {
             (Some(prep), true, true) => {
-                let udp_fut = try_udp_kcp_direct(prep, udp_candidates, host_sign_pk);
+                let udp_fut = try_udp_slnp_direct(prep, udp_candidates, host_sign_pk);
                 let tcp_fut = async move {
                     tokio::time::sleep(DIRECT_TCP_HEADSTART_DELAY).await;
                     race_direct_tcp(&tcp_candidates).await.map(|stream| {
@@ -1203,6 +1204,8 @@ pub async fn try_establish_signal_v2(
                             peer_ed25519_pk: Some(host_sign_pk),
                             kcp_guard: None,
                             kcp_sibling: None,
+                            slnp_guard: None,
+                            slnp_input: None,
                         }
                     })
                 };
@@ -1228,7 +1231,7 @@ pub async fn try_establish_signal_v2(
                 }
             }
             (Some(prep), true, false) => {
-                if let Some(est) = try_udp_kcp_direct(prep, udp_candidates, host_sign_pk).await {
+                if let Some(est) = try_udp_slnp_direct(prep, udp_candidates, host_sign_pk).await {
                     return Ok(Some(est));
                 }
             }
@@ -1241,6 +1244,8 @@ pub async fn try_establish_signal_v2(
                         peer_ed25519_pk: Some(host_sign_pk),
                         kcp_guard: None,
                         kcp_sibling: None,
+                        slnp_guard: None,
+                        slnp_input: None,
                     }));
                 }
             }
@@ -1260,6 +1265,8 @@ pub async fn try_establish_signal_v2(
             peer_ed25519_pk: Some(host_sign_pk),
             kcp_guard: None,
             kcp_sibling: None,
+            slnp_guard: None,
+            slnp_input: None,
         }));
     }
 

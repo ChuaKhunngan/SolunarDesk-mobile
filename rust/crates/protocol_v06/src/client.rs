@@ -218,19 +218,26 @@ async fn run_session_loop(
     let _ = evt_tx.send(KernelEvent::StateChanged(KernelState::Streaming));
 
     let _kcp_guard = established.kcp_guard;
+    let _slnp_guard = established.slnp_guard;
     let (mut reader, mut writer) = established.stream.into_split();
     let transport = established.transport;
     let (echo_tx, mut echo_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
-    // On KCP-over-UDP sessions with E2EE, asynchronously open the dedicated encrypted
-    // input sibling lane (`rd-input-lane-v1`) so pointer/keyboard/gamepad events never
-    // contend with video keyframes. If the host doesn't accept it, stay on primary stream.
+    // On SLNP v2.0 or KCP-over-UDP sessions with E2EE, asynchronously open the dedicated
+    // encrypted priority-0 input lane so pointer/keyboard/gamepad events never contend
+    // with video keyframes. If the host doesn't accept it, stay on primary stream.
     let (input_lane_tx, mut input_lane_rx) =
-        tokio::sync::oneshot::channel::<(ProtocolReader, ProtocolWriter)>();
-    if let (Some(sibling), Some(key)) = (established.kcp_sibling, master_key) {
+        tokio::sync::oneshot::channel::<(Option<ProtocolReader>, ProtocolWriter)>();
+    if let (Some(slnp_in), Some(key)) = (established.slnp_input, master_key) {
         tokio::spawn(async move {
-            if let Ok(lane) = sibling.open_input_lane(key).await {
-                let _ = input_lane_tx.send(lane);
+            if let Ok(in_wr) = slnp_in.open_input_lane(key).await {
+                let _ = input_lane_tx.send((None, in_wr));
+            }
+        });
+    } else if let (Some(sibling), Some(key)) = (established.kcp_sibling, master_key) {
+        tokio::spawn(async move {
+            if let Ok((in_rd, in_wr)) = sibling.open_input_lane(key).await {
+                let _ = input_lane_tx.send((Some(in_rd), in_wr));
             }
         });
     } else {
@@ -242,7 +249,7 @@ async fn run_session_loop(
     // length-prefixed XSalsa20-Poly1305 stream whenever input events are sent.
     let writer_evt_tx = evt_tx.clone();
     let writer_task = tokio::spawn(async move {
-        let mut input_lane: Option<(ProtocolReader, ProtocolWriter)> = None;
+        let mut input_lane: Option<(Option<ProtocolReader>, ProtocolWriter)> = None;
         let mut input_lane_pending = true;
         let mut keepalive = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(10),

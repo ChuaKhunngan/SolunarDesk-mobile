@@ -12,6 +12,7 @@ pub mod kcp_transport;
 pub mod kernel;
 mod signal;
 pub mod signal_v2;
+pub mod slnp_transport;
 pub mod stun_punch;
 mod wire;
 

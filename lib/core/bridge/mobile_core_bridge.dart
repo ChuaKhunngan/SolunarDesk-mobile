@@ -639,8 +639,8 @@ class MobileCoreBridge {
         if (!_telemetry!(handle, ptr)) return null;
         final raw = ptr.ref;
         final transportLabel = switch (raw.transport) {
-          1 => 'UDP',
-          2 => 'DIRECT',
+          1 => 'SLNP',
+          2 => 'TCP',
           _ => 'RELAY',
         };
         return SessionTelemetry(
