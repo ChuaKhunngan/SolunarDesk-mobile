@@ -411,7 +411,6 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck> {
                   _fnPill('⇧⌘4', () => _tapKey(0x34, overrideMods: 8 | 4)),
                   _fnPill('⌥⌘⎋', () => _tapKey(0x1B, overrideMods: 8 | 2)),
                   _fnPill('⌘W', () => _tapKey(0x77, overrideMods: 8)),
-                  _fnPill('⌘Q', () => _tapKey(0x71, overrideMods: 8)),
                 ] else ...[
                   _fnPill('Ctrl+C', () => _tapKey(0x63, overrideMods: 1)),
                   _fnPill('Ctrl+V', () => _tapKey(0x76, overrideMods: 1)),

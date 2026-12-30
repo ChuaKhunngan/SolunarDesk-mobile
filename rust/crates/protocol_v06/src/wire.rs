@@ -372,7 +372,7 @@ pub fn encode_test_delay_message(msg: &TestDelayMsg) -> Vec<u8> {
     inner.push_u32(4, msg.target_bitrate);
 
     let mut env = WireWriter::new();
-    env.push_bytes(5, &inner.into_bytes());
+    env.push_message(5, &inner.into_bytes());
     env.into_bytes()
 }
 
@@ -388,7 +388,7 @@ pub fn encode_mouse_event(mask: i32, x: i32, y: i32, modifiers: &[u32]) -> Vec<u
         inner.push_u32(4, m);
     }
     let mut env = WireWriter::new();
-    env.push_bytes(10, &inner.into_bytes());
+    env.push_message(10, &inner.into_bytes());
     env.into_bytes()
 }
 
@@ -417,7 +417,7 @@ pub fn encode_key_event(
         inner.push_u32(8, m);
     }
     let mut env = WireWriter::new();
-    env.push_bytes(15, &inner.into_bytes());
+    env.push_message(15, &inner.into_bytes());
     env.into_bytes()
 }
 
@@ -433,7 +433,7 @@ pub fn encode_refresh_video(display: Option<i32>) -> Vec<u8> {
         }
     }
     let mut env = WireWriter::new();
-    env.push_bytes(19, &misc.into_bytes());
+    env.push_message(19, &misc.into_bytes());
     env.into_bytes()
 }
 
@@ -443,10 +443,10 @@ pub fn encode_switch_display(display: i32) -> Vec<u8> {
     sw.push_varint(display as u32 as u64);
 
     let mut misc = WireWriter::new();
-    misc.push_bytes(5, &sw.into_bytes());
+    misc.push_message(5, &sw.into_bytes());
 
     let mut env = WireWriter::new();
-    env.push_bytes(19, &misc.into_bytes());
+    env.push_message(19, &misc.into_bytes());
     env.into_bytes()
 }
 
@@ -841,4 +841,23 @@ fn decode_misc(bytes: &[u8]) -> Option<SessionInbound> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_test_delay_encodes_oneof_tag_and_roundtrips() {
+        let msg = TestDelayMsg {
+            time: 0,
+            from_client: false,
+            last_delay: 0,
+            target_bitrate: 0,
+        };
+        let encoded = encode_test_delay_message(&msg);
+        assert_eq!(encoded, vec![0x2A, 0x00]);
+        let decoded = decode_session_message(&encoded, TransportKind::Relay, true);
+        assert!(matches!(decoded, Some(SessionInbound::TestDelay(_))));
+    }
 }

@@ -226,6 +226,17 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
     final snap = MobileCoreBridge.instance.pollTelemetry(_sessionHandle);
     if (!mounted || snap == null) return;
 
+    final prev = _telemetry;
+    if (prev == null ||
+        prev.phase != snap.phase ||
+        prev.lastError != snap.lastError) {
+      debugPrint(
+        '[SolunarSession] target=${widget.target} phase=${snap.phase} '
+        'transport=${snap.transportLabel} rtt=${snap.rttMs.toStringAsFixed(0)}ms '
+        'err="${snap.lastError}"',
+      );
+    }
+
     if (!_peerMetaSynced && snap.phase == 3) {
       final meta = MobileCoreBridge.instance.readPeerMeta(_sessionHandle);
       if (meta != null) {
@@ -303,7 +314,14 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
     final isDisconnectedOrError =
         t != null && (t.phase == 5 || t.lastError.isNotEmpty);
 
-    return Scaffold(
+    return PopScope(
+      canPop: _keyboardMode == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _keyboardMode != null) {
+          setState(() => _keyboardMode = null);
+        }
+      },
+      child: Scaffold(
       backgroundColor: const Color(0xFF0A0D14),
       resizeToAvoidBottomInset: true,
       body: Stack(
@@ -800,6 +818,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
               ),
             ),
         ],
+      ),
       ),
     );
   }

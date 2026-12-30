@@ -62,6 +62,14 @@ impl WireWriter {
         }
     }
 
+    /// Always writes a length-delimited submessage field even when `data` is empty
+    /// (required for proto3 `oneof` submessages whose fields are all default values).
+    pub fn push_message(&mut self, field: u32, data: &[u8]) {
+        self.push_tag(field, WIRE_LEN);
+        self.push_varint(data.len() as u64);
+        self.buf.extend_from_slice(data);
+    }
+
     pub fn push_string(&mut self, field: u32, text: &str) {
         self.push_bytes(field, text.as_bytes());
     }

@@ -215,21 +215,30 @@ async fn run_session_loop(
     // Full-duplex split: reader NEVER sits inside tokio::select! with commands,
     // preventing mid-frame read_exact cancellation that would desync the
     // length-prefixed XSalsa20-Poly1305 stream whenever input events are sent.
+    let writer_evt_tx = evt_tx.clone();
     let writer_task = tokio::spawn(async move {
-        loop {
+        let mut keepalive = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            Duration::from_secs(10),
+        );
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        let res: Result<(), ClientError> = loop {
             tokio::select! {
                 biased;
                 Some(raw_echo) = echo_rx.recv() => {
-                    writer.send_frame(&raw_echo).await?;
+                    if let Err(e) = writer.send_frame(&raw_echo).await {
+                        break Err(ClientError::Framing(e));
+                    }
                 }
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
-                        break;
+                        break Ok(());
                     };
-                    match cmd {
+                    let send_res = match cmd {
                         KernelCommand::Mouse { mask, x, y, modifiers } => {
                             let bytes = encode_mouse_event(mask, x, y, &modifiers);
-                            writer.send_frame(&bytes).await?;
+                            writer.send_frame(&bytes).await
                         }
                         KernelCommand::Key { down, press, control_key, chr, unicode, seq, modifiers } => {
                             let bytes = encode_key_event(
@@ -241,34 +250,54 @@ async fn run_session_loop(
                                 seq.as_deref(),
                                 &modifiers,
                             );
-                            writer.send_frame(&bytes).await?;
+                            writer.send_frame(&bytes).await
                         }
                         KernelCommand::Gamepad(payload) => {
                             let bytes = encode_gamepad_payload(&payload);
-                            writer.send_frame(&bytes).await?;
+                            writer.send_frame(&bytes).await
                         }
                         KernelCommand::RefreshVideo(display) => {
                             let bytes = encode_refresh_video(display);
-                            writer.send_frame(&bytes).await?;
+                            writer.send_frame(&bytes).await
                         }
                         KernelCommand::SwitchDisplay(display) => {
                             let bytes = encode_switch_display(display);
-                            writer.send_frame(&bytes).await?;
+                            writer.send_frame(&bytes).await
                         }
                         KernelCommand::Close => {
-                            break;
+                            break Ok(());
                         }
+                    };
+                    if let Err(e) = send_res {
+                        break Err(ClientError::Framing(e));
+                    }
+                }
+                _ = keepalive.tick() => {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let ping = encode_test_delay_message(&crate::wire::TestDelayMsg {
+                        time: now_ms,
+                        from_client: true,
+                        last_delay: 0,
+                        target_bitrate: 0,
+                    });
+                    if let Err(e) = writer.send_frame(&ping).await {
+                        break Err(ClientError::Framing(e));
                     }
                 }
             }
+        };
+        if let Err(err) = res {
+            let _ = writer_evt_tx.send(KernelEvent::Error(format!("write failed: {err}")));
         }
-        Ok::<(), ClientError>(())
+        let _ = writer.shutdown().await;
     });
 
     let read_res: Result<(), ClientError> = loop {
         let raw = match reader.recv_frame().await {
             Ok(bytes) => bytes,
-            Err(crate::framing::FramingError::UnexpectedEof) => break Ok(()),
             Err(e) => break Err(ClientError::Framing(e)),
         };
         if raw.is_empty() {

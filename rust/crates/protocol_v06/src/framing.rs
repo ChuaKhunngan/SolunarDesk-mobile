@@ -157,10 +157,12 @@ impl StreamCipher {
         })
     }
 
+    #[allow(dead_code)]
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, FramingError> {
         self.send.encrypt(plaintext)
     }
 
+    #[allow(dead_code)]
     pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, FramingError> {
         self.recv.decrypt(ciphertext)
     }
@@ -279,6 +281,10 @@ pub struct ProtocolWriter {
 impl ProtocolWriter {
     pub async fn send_frame(&mut self, payload: &[u8]) -> Result<(), FramingError> {
         write_framed(&mut self.writer, self.cipher.as_mut(), payload).await
+    }
+
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        self.writer.shutdown().await
     }
 }
 
