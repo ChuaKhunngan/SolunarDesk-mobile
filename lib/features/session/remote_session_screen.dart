@@ -51,7 +51,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   bool _peerMetaSynced = false;
 
   int? _textureId;
-  String _surfaceMimeType = 'video/hevc';
+  String _surfaceMimeType = 'video/avc';
   int _surfaceWidth = 1920;
   int _surfaceHeight = 1080;
   bool _receivedVideo = false;
@@ -129,7 +129,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   }
 
   Future<void> _initVideoSurface({
-    String mimeType = 'video/hevc',
+    String mimeType = 'video/avc',
     int width = 1920,
     int height = 1080,
   }) async {

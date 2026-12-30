@@ -231,7 +231,7 @@ impl ManagedSession {
         } else {
             cfg.signal_server = DEFAULT_SIGNAL_SERVER.to_string();
         }
-        cfg.preferred_codec = VideoCodec::H265;
+        cfg.preferred_codec = VideoCodec::H264;
         cfg.max_fps = match spec.scene {
             ScenePreset::GamingLowLatency => 120,
             _ => 60,

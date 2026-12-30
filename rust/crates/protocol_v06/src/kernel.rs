@@ -66,7 +66,7 @@ impl ProtocolConfig {
             force_relay: false,
             client_id: "sd-mobile-01".to_string(),
             client_name: "SolunarDesk Mobile".to_string(),
-            preferred_codec: VideoCodec::H265,
+            preferred_codec: VideoCodec::H264,
             max_fps: 60,
         }
     }

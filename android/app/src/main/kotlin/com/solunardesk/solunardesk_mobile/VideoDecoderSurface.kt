@@ -61,6 +61,7 @@ private class HardwareSurfaceDecoder(
     private var currentHeight: Int = height.coerceAtLeast(240)
     private var awaitingKeyFrame: Boolean = true
     private var renderedFrames: Long = 0L
+    private var loggedFirstKeyFrame: Boolean = false
     private var lastKeyFramePayload: ByteArray? = null
     private val bufferInfo = MediaCodec.BufferInfo()
 
@@ -132,6 +133,11 @@ private class HardwareSurfaceDecoder(
     fun submitFrame(payload: ByteArray, ptsUs: Long, isKeyFrame: Boolean): Boolean {
         if (isKeyFrame) {
             lastKeyFramePayload = payload.copyOf()
+            if (!loggedFirstKeyFrame) {
+                loggedFirstKeyFrame = true
+                val head = payload.take(24).joinToString(" ") { "%02x".format(it) }
+                Log.i(TAG, "First keyframe ($mimeType) size=${payload.size} head=[$head]")
+            }
         }
         if (awaitingKeyFrame && !isKeyFrame) {
             return false
@@ -193,13 +199,16 @@ private class HardwareSurfaceDecoder(
     }
 
     private fun drainOutput(mediaCodec: MediaCodec) {
+        val waitUs = if (renderedFrames == 0L) 2_000L else 0L
         while (true) {
-            val outputIndex = mediaCodec.dequeueOutputBuffer(bufferInfo, 0)
+            val outputIndex = mediaCodec.dequeueOutputBuffer(bufferInfo, waitUs)
             if (outputIndex >= 0) {
                 mediaCodec.releaseOutputBuffer(outputIndex, true)
                 renderedFrames++
                 if (renderedFrames == 1L) {
                     Log.i(TAG, "First decoded frame rendered to SurfaceTexture ($mimeType)")
+                } else if (renderedFrames % 120L == 0L) {
+                    Log.i(TAG, "Rendered $renderedFrames frames ($mimeType)")
                 }
             } else if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 Log.i(TAG, "Output format changed: ${mediaCodec.outputFormat}")
