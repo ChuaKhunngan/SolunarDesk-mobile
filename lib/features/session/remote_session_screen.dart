@@ -42,6 +42,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   late bool _showHud;
   ControlOverlayPreset _overlayPreset = ControlOverlayPreset.off;
   bool _editOverlay = false;
+  bool _dockExpanded = false;
   int _overlayResetVersion = 0;
   KeyboardDeckMode? _keyboardMode;
   bool _muted = false;
@@ -49,6 +50,10 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   bool _fillScreen = false;
   bool _peerMetaSynced = false;
   String _remotePlatform = '';
+
+  DateTime? _lastBackPress;
+  bool _showBackToast = false;
+  Timer? _backToastTimer;
 
   int? _textureId;
   String _surfaceMimeType = 'video/avc';
@@ -68,6 +73,8 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   @override
   void initState() {
     super.initState();
+    FocusManager.instance.primaryFocus?.unfocus();
+    SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     _applyOrientation(landscape: true);
 
@@ -209,6 +216,9 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
 
   @override
   void dispose() {
+    _backToastTimer?.cancel();
+    FocusManager.instance.primaryFocus?.unfocus();
+    SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     _zoomNotifier.dispose();
@@ -293,6 +303,41 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
     });
   }
 
+  void _handleSessionBack(bool isDisconnectedOrError) {
+    if (_keyboardMode != null) {
+      FocusManager.instance.primaryFocus?.unfocus();
+      SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+      setState(() => _keyboardMode = null);
+      return;
+    }
+    if (_dockExpanded) {
+      setState(() => _dockExpanded = false);
+      return;
+    }
+    if (_editOverlay) {
+      setState(() => _editOverlay = false);
+      return;
+    }
+    if (isDisconnectedOrError || !_receivedVideo) {
+      Navigator.of(context).pop();
+      return;
+    }
+    final now = DateTime.now();
+    if (_lastBackPress != null &&
+        now.difference(_lastBackPress!) <= const Duration(seconds: 2)) {
+      _backToastTimer?.cancel();
+      Navigator.of(context).pop();
+      return;
+    }
+    _lastBackPress = now;
+    HapticFeedback.lightImpact();
+    setState(() => _showBackToast = true);
+    _backToastTimer?.cancel();
+    _backToastTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _showBackToast = false);
+    });
+  }
+
   String _phaseText(AppStrings s, SessionTelemetry? t) {
     if (t == null) return s.t('state_signaling');
     if (t.lastError.isNotEmpty) return t.lastError;
@@ -315,11 +360,9 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
         t != null && (t.phase == 5 || t.lastError.isNotEmpty);
 
     return PopScope(
-      canPop: _keyboardMode == null,
+      canPop: false,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _keyboardMode != null) {
-          setState(() => _keyboardMode = null);
-        }
+        if (!didPop) _handleSessionBack(isDisconnectedOrError);
       },
       child: Scaffold(
       backgroundColor: const Color(0xFF0A0D14),
@@ -754,6 +797,8 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
             ),
 
           FloatingSessionDock(
+            expanded: _dockExpanded,
+            onExpandedChanged: (v) => setState(() => _dockExpanded = v),
             scene: _scene,
             touchMode: _touchMode,
             overlayPreset: _overlayPreset,
@@ -791,6 +836,48 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
             },
             onDisconnect: () => Navigator.of(context).pop(),
           ),
+
+          if (_showBackToast)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 24,
+              child: IgnorePointer(
+                child: SafeArea(
+                  top: false,
+                  child: Center(
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(999),
+                      child: BackdropFilter(
+                        filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 9,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xDC111622),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: const Color(0xFF6E6BFF)
+                                  .withValues(alpha: 0.55),
+                            ),
+                          ),
+                          child: Text(
+                            s.t('back_again_disconnect'),
+                            style: const TextStyle(
+                              color: Color(0xFFF3F6FC),
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
 
           if (_keyboardMode != null)
             Positioned(

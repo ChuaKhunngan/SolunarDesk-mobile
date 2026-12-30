@@ -127,6 +127,8 @@ class AppStrings {
     'fill_screen': 'Fill Screen',
     'quick_actions': 'Quick Controls',
     'gamepad_label': 'Gamepad',
+    'back_again_exit': 'Press back again to exit',
+    'back_again_disconnect': 'Press back again to disconnect',
     'version': 'Version',
     'license': 'MPL-2.0',
   };
@@ -225,6 +227,8 @@ class AppStrings {
     'fill_screen': '铺满屏幕',
     'quick_actions': '快捷操作',
     'gamepad_label': '游戏按键',
+    'back_again_exit': '再按一次返回键退出应用',
+    'back_again_disconnect': '再按一次返回键断开连接',
     'version': '版本',
     'license': 'MPL-2.0',
   };
@@ -323,6 +327,8 @@ class AppStrings {
     'fill_screen': '鋪滿螢幕',
     'quick_actions': '快捷操作',
     'gamepad_label': '遊戲按鍵',
+    'back_again_exit': '再按一次返回鍵退出應用程式',
+    'back_again_disconnect': '再按一次返回鍵中斷連線',
     'version': '版本',
     'license': 'MPL-2.0',
   };
@@ -421,6 +427,8 @@ class AppStrings {
     'fill_screen': '全画面',
     'quick_actions': 'クイック操作',
     'gamepad_label': 'ゲームパッド',
+    'back_again_exit': 'もう一度戻ると終了します',
+    'back_again_disconnect': 'もう一度戻ると切断します',
     'version': 'バージョン',
     'license': 'MPL-2.0',
   };
@@ -519,6 +527,8 @@ class AppStrings {
     'fill_screen': '화면 채우기',
     'quick_actions': '빠른 제어',
     'gamepad_label': '게임패드',
+    'back_again_exit': '뒤로 버튼을 한 번 더 누르면 종료됩니다',
+    'back_again_disconnect': '뒤로 버튼을 한 번 더 누르면 연결이 해제됩니다',
     'version': '버전',
     'license': 'MPL-2.0',
   };
@@ -617,6 +627,8 @@ class AppStrings {
     'fill_screen': 'Rellenar',
     'quick_actions': 'Controles rápidos',
     'gamepad_label': 'Mando',
+    'back_again_exit': 'Pulsa atrás otra vez para salir',
+    'back_again_disconnect': 'Pulsa atrás otra vez para desconectar',
     'version': 'Versión',
     'license': 'MPL-2.0',
   };

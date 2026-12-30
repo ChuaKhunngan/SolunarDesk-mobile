@@ -145,37 +145,88 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
   }
 
+  void _dismissKeyboard() {
+    FocusManager.instance.primaryFocus?.unfocus();
+    SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+  }
+
   Future<void> _promptPasswordAndLaunch(HostEndpoint host) async {
     final s = AppStringsScope.of(context);
     final controller = TextEditingController();
+    var obscure = true;
     final password = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(s.t('password_dialog_title')),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          obscureText: true,
-          textInputAction: TextInputAction.go,
-          onSubmitted: (v) => Navigator.of(ctx).pop(v),
-          decoration: InputDecoration(
-            hintText: s.t('password_hint'),
-            prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text(s.t('password_dialog_title')),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            obscureText: obscure,
+            keyboardType: TextInputType.visiblePassword,
+            autocorrect: false,
+            enableSuggestions: false,
+            enableIMEPersonalizedLearning: false,
+            textInputAction: TextInputAction.go,
+            onSubmitted: (v) {
+              _dismissKeyboard();
+              Navigator.of(ctx).pop(v);
+            },
+            decoration: InputDecoration(
+              hintText: s.t('password_hint'),
+              prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
+              suffixIcon: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.content_paste_rounded, size: 18),
+                    onPressed: () async {
+                      final data = await Clipboard.getData(
+                        Clipboard.kTextPlain,
+                      );
+                      final text = data?.text?.trim() ?? '';
+                      if (text.isNotEmpty) {
+                        controller.text = text;
+                        controller.selection = TextSelection.collapsed(
+                          offset: text.length,
+                        );
+                      }
+                    },
+                  ),
+                  IconButton(
+                    icon: Icon(
+                      obscure
+                          ? Icons.visibility_outlined
+                          : Icons.visibility_off_outlined,
+                      size: 18,
+                    ),
+                    onPressed: () => setDialogState(() => obscure = !obscure),
+                  ),
+                ],
+              ),
+            ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                _dismissKeyboard();
+                Navigator.of(ctx).pop();
+              },
+              child: Text(s.t('cancel')),
+            ),
+            FilledButton(
+              onPressed: () {
+                _dismissKeyboard();
+                Navigator.of(ctx).pop(controller.text);
+              },
+              child: Text(s.t('connect_action')),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: Text(s.t('cancel')),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(controller.text),
-            child: Text(s.t('connect_action')),
-          ),
-        ],
       ),
     );
     controller.dispose();
+    _dismissKeyboard();
     if (password == null || !mounted) return;
     _launchSession(
       host.id,
@@ -191,6 +242,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }) {
     final cleaned = target.trim();
     if (cleaned.isEmpty) return;
+    _dismissKeyboard();
 
     ref
         .read(hostListProvider.notifier)
@@ -308,8 +360,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           const SizedBox(width: 8),
         ],
       ),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 10, 16, 36),
+      body: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onTap: _dismissKeyboard,
+        child: ListView(
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 36),
         children: [
           Container(
             decoration: BoxDecoration(
@@ -392,6 +448,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 const SizedBox(height: 14),
                 TextField(
                   controller: _targetController,
+                  keyboardType: TextInputType.visiblePassword,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  enableIMEPersonalizedLearning: false,
                   textInputAction: TextInputAction.next,
                   style: TextStyle(
                     color: p.text,
@@ -429,6 +489,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 TextField(
                   controller: _passwordController,
                   obscureText: _obscurePassword,
+                  keyboardType: TextInputType.visiblePassword,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  enableIMEPersonalizedLearning: false,
                   textInputAction: TextInputAction.go,
                   style: TextStyle(
                     color: p.text,
@@ -571,7 +635,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 onRemove: () =>
                     ref.read(hostListProvider.notifier).removeHost(host.id),
               ),
-        ],
+          ],
+        ),
       ),
     );
   }

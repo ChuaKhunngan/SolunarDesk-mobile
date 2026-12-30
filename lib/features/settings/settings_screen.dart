@@ -242,6 +242,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 TextField(
                   controller: _serverController,
                   onChanged: notifier.setSignalServer,
+                  keyboardType: TextInputType.url,
+                  autocorrect: false,
+                  enableSuggestions: false,
                   style: TextStyle(color: p.text, fontSize: 14),
                   decoration: InputDecoration(
                     labelText: s.t('signal_server'),
@@ -275,7 +278,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 const SolunarBrandMark(size: 26),
                 const SizedBox(width: 12),
                 Text(
-                  '${s.t('brand')} v0.3.0',
+                  '${s.t('brand')} v0.4.5',
                   style: TextStyle(
                     color: p.text,
                     fontSize: 14,

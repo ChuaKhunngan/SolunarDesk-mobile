@@ -41,7 +41,8 @@ class RemoteKeyboardDeck extends StatefulWidget {
   State<RemoteKeyboardDeck> createState() => _RemoteKeyboardDeckState();
 }
 
-class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck> {
+class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck>
+    with WidgetsBindingObserver {
   static const String _sentinel = '\u200B';
 
   _ModLatch _ctrl = _ModLatch.off;
@@ -57,6 +58,7 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck> {
       TextEditingController(text: _sentinel);
   final FocusNode _imeFocusNode = FocusNode();
   bool _resettingIme = false;
+  bool _imeWasVisible = false;
 
   bool get _isMacHost {
     if (_macOverride != null) return _macOverride!;
@@ -73,6 +75,7 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _imeController.selection = const TextSelection.collapsed(offset: 1);
     _imeController.addListener(_handleImeChanged);
     if (widget.mode == KeyboardDeckMode.ime) {
@@ -85,15 +88,34 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck> {
     super.didUpdateWidget(oldWidget);
     if (widget.mode == KeyboardDeckMode.ime &&
         oldWidget.mode != KeyboardDeckMode.ime) {
+      _imeWasVisible = false;
       _requestImeFocus();
     } else if (widget.mode != KeyboardDeckMode.ime &&
         oldWidget.mode == KeyboardDeckMode.ime) {
+      _imeWasVisible = false;
       _imeFocusNode.unfocus();
+      SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+    }
+  }
+
+  @override
+  void didChangeMetrics() {
+    if (!mounted || widget.mode != KeyboardDeckMode.ime) return;
+    final views = WidgetsBinding.instance.platformDispatcher.views;
+    if (views.isEmpty) return;
+    final view = views.first;
+    final bottomInset = view.viewInsets.bottom / view.devicePixelRatio;
+    if (bottomInset > 80) {
+      _imeWasVisible = true;
+    } else if (_imeWasVisible && bottomInset <= 0) {
+      _imeWasVisible = false;
+      widget.onClose();
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _releaseAllModifiers();
     _imeController.removeListener(_handleImeChanged);
     _imeController.dispose();
@@ -105,6 +127,7 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && widget.mode == KeyboardDeckMode.ime) {
         _imeFocusNode.requestFocus();
+        SystemChannels.textInput.invokeMethod<void>('TextInput.show');
       }
     });
   }
@@ -112,19 +135,27 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck> {
   void _handleImeChanged() {
     if (_resettingIme) return;
     final val = _imeController.value;
-    // Wait until Pinyin / CJK IME finishes composing a word.
+    // Wait until Pinyin / Wubi / handwriting IME finishes composing a word.
     if (!val.composing.isCollapsed) return;
 
     final text = val.text;
     if (text == _sentinel) return;
 
     if (text.isEmpty) {
-      // User tapped Backspace on Android IME.
+      // User tapped Backspace on Android system or third-party IME.
       _tapKey(0x08);
     } else {
       final committed = text.replaceAll(_sentinel, '');
       if (committed.isNotEmpty) {
-        widget.onSendText(committed);
+        final parts = committed.split('\n');
+        for (var i = 0; i < parts.length; i++) {
+          if (parts[i].isNotEmpty) {
+            widget.onSendText(parts[i]);
+          }
+          if (i < parts.length - 1) {
+            _tapKey(0x0D);
+          }
+        }
       }
     }
 
@@ -750,13 +781,13 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck> {
   Widget _buildImeBar(AppStrings s) {
     final metaLabel = _isMacHost ? '⌘' : 'Win';
     return Padding(
-      padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
+      padding: const EdgeInsets.fromLTRB(8, 5, 8, 6),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // Accessory strip right above system keyboard
+          // Compact accessory strip right above system / third-party IME
           SizedBox(
-            height: 32,
+            height: 30,
             child: ListView(
               scrollDirection: Axis.horizontal,
               children: [
@@ -776,54 +807,60 @@ class _RemoteKeyboardDeckState extends State<RemoteKeyboardDeck> {
               ],
             ),
           ),
-          const SizedBox(height: 6),
-          Container(
-            height: 38,
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            decoration: BoxDecoration(
-              color: const Color(0xFF151C2C),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: const Color(0xFF283450)),
-            ),
-            child: Row(
-              children: [
-                const Icon(
-                  Icons.bolt_rounded,
-                  size: 15,
-                  color: Color(0xFF34D399),
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: TextField(
-                    controller: _imeController,
-                    focusNode: _imeFocusNode,
-                    autofocus: true,
-                    autocorrect: false,
-                    enableSuggestions: true,
-                    textInputAction: TextInputAction.newline,
-                    onSubmitted: (_) {
-                      _tapKey(0x0D);
-                      _requestImeFocus();
-                    },
-                    style: const TextStyle(
-                      color: Color(0xFFF3F6FC),
-                      fontSize: 13,
-                    ),
-                    decoration: InputDecoration(
-                      isDense: true,
-                      filled: false,
-                      border: InputBorder.none,
-                      enabledBorder: InputBorder.none,
-                      focusedBorder: InputBorder.none,
-                      hintText: s.t('kb_ime_live_hint'),
-                      hintStyle: const TextStyle(
-                        color: Color(0xFF6B7896),
-                        fontSize: 12,
+          const SizedBox(height: 5),
+          GestureDetector(
+            onTap: _requestImeFocus,
+            child: Container(
+              height: 34,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              decoration: BoxDecoration(
+                color: const Color(0xFF151C2C),
+                borderRadius: BorderRadius.circular(9),
+                border: Border.all(color: const Color(0xFF283450)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.bolt_rounded,
+                    size: 14,
+                    color: Color(0xFF34D399),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: TextField(
+                      controller: _imeController,
+                      focusNode: _imeFocusNode,
+                      autofocus: true,
+                      maxLines: 1,
+                      keyboardType: TextInputType.text,
+                      autocorrect: false,
+                      enableSuggestions: true,
+                      textInputAction: TextInputAction.send,
+                      onSubmitted: (_) {
+                        _tapKey(0x0D);
+                        _requestImeFocus();
+                      },
+                      style: const TextStyle(
+                        color: Color(0xFFF3F6FC),
+                        fontSize: 13,
+                      ),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        contentPadding: EdgeInsets.zero,
+                        filled: false,
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        hintText: s.t('kb_ime_live_hint'),
+                        hintStyle: const TextStyle(
+                          color: Color(0xFF6B7896),
+                          fontSize: 12,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ],

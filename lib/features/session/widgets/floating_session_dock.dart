@@ -14,6 +14,8 @@ import 'remote_keyboard_deck.dart';
 class FloatingSessionDock extends StatefulWidget {
   const FloatingSessionDock({
     super.key,
+    required this.expanded,
+    required this.onExpandedChanged,
     required this.scene,
     required this.touchMode,
     required this.overlayPreset,
@@ -35,6 +37,8 @@ class FloatingSessionDock extends StatefulWidget {
     required this.onDisconnect,
   });
 
+  final bool expanded;
+  final ValueChanged<bool> onExpandedChanged;
   final ScenePolicy scene;
   final TouchInputMode touchMode;
   final ControlOverlayPreset overlayPreset;
@@ -61,7 +65,7 @@ class FloatingSessionDock extends StatefulWidget {
 }
 
 class _FloatingSessionDockState extends State<FloatingSessionDock> {
-  bool _expanded = false;
+  bool get _expanded => widget.expanded;
   bool _snappedRight = true;
   double _topOffset = 56;
   double? _dragLeft;
@@ -72,6 +76,17 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
   void initState() {
     super.initState();
     _armIdleTimer();
+  }
+
+  @override
+  void didUpdateWidget(covariant FloatingSessionDock oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.expanded && !widget.expanded) {
+      _armIdleTimer();
+    } else if (!oldWidget.expanded && widget.expanded) {
+      _idleTimer?.cancel();
+      if (_idle) setState(() => _idle = false);
+    }
   }
 
   @override
@@ -93,17 +108,16 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
 
   void _toggleExpanded() {
     HapticFeedback.selectionClick();
-    setState(() {
-      _expanded = !_expanded;
-      _idle = false;
-    });
-    if (!_expanded) _armIdleTimer();
+    final next = !_expanded;
+    setState(() => _idle = false);
+    widget.onExpandedChanged(next);
+    if (!next) _armIdleTimer();
   }
 
   void _openKb(KeyboardDeckMode target) {
     HapticFeedback.selectionClick();
     final next = widget.keyboardMode == target ? null : target;
-    setState(() => _expanded = false);
+    widget.onExpandedChanged(false);
     widget.onSelectKeyboardMode(next);
     _armIdleTimer();
   }
@@ -407,7 +421,7 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
                                 const Spacer(),
                                 GestureDetector(
                                   onTap: () {
-                                    setState(() => _expanded = false);
+                                    widget.onExpandedChanged(false);
                                     widget.onToggleEditOverlay();
                                   },
                                   child: Text(
