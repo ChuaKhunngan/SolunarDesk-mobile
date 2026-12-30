@@ -46,7 +46,6 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   int _overlayResetVersion = 0;
   KeyboardDeckMode? _keyboardMode;
   bool _muted = false;
-  bool _isLandscape = true;
   bool _fillScreen = false;
   bool _peerMetaSynced = false;
   String _remotePlatform = '';
@@ -76,7 +75,12 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
     FocusManager.instance.primaryFocus?.unfocus();
     SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-    _applyOrientation(landscape: true);
+    // Allow automatic sensor rotation between portrait and landscape.
+    SystemChrome.setPreferredOrientations(const [
+      DeviceOrientation.portraitUp,
+      DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeRight,
+    ]);
 
     final settings = ref.read(viewerSettingsProvider);
     _scene = widget.initialScene;
@@ -120,7 +124,6 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
   }
 
   void _applyOrientation({required bool landscape}) {
-    _isLandscape = landscape;
     if (landscape) {
       SystemChrome.setPreferredOrientations(const [
         DeviceOrientation.landscapeLeft,
@@ -806,7 +809,8 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
             keyboardMode: _keyboardMode,
             showHud: _showHud,
             muted: _muted,
-            isLandscape: _isLandscape,
+            isLandscape:
+                MediaQuery.orientationOf(context) == Orientation.landscape,
             fillScreen: _fillScreen,
             onSceneChanged: _changeScene,
             onTouchModeChanged: (m) => setState(() => _touchMode = m),
@@ -828,8 +832,11 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen> {
                 setState(() => _keyboardMode = mode),
             onToggleHud: () => setState(() => _showHud = !_showHud),
             onToggleMute: _toggleMute,
-            onToggleOrientation: () =>
-                setState(() => _applyOrientation(landscape: !_isLandscape)),
+            onToggleOrientation: () {
+              final currentlyLandscape =
+                  MediaQuery.orientationOf(context) == Orientation.landscape;
+              _applyOrientation(landscape: !currentlyLandscape);
+            },
             onToggleFillScreen: () {
               _zoomNotifier.value = 1.0;
               setState(() => _fillScreen = !_fillScreen);
