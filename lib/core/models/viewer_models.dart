@@ -45,6 +45,43 @@ enum ControlOverlayPreset {
   final String l10nKey;
 }
 
+enum SessionOrientationMode {
+  auto('orient_auto', 'toast_orient_auto'),
+  landscape('orient_landscape', 'toast_orient_landscape'),
+  portrait('orient_portrait', 'toast_orient_portrait');
+
+  const SessionOrientationMode(this.l10nKey, this.toastKey);
+
+  final String l10nKey;
+  final String toastKey;
+
+  /// Advances orientation mode in a 3-step cycle:
+  /// auto -> opposite locked -> other locked -> auto.
+  static (SessionOrientationMode nextMode, Orientation? nextOrigin) cycleNext({
+    required SessionOrientationMode currentMode,
+    required Orientation currentOrientation,
+    required Orientation? cycleOrigin,
+  }) {
+    switch (currentMode) {
+      case SessionOrientationMode.auto:
+        final next = currentOrientation == Orientation.landscape
+            ? SessionOrientationMode.portrait
+            : SessionOrientationMode.landscape;
+        return (next, currentOrientation);
+      case SessionOrientationMode.landscape:
+        if (cycleOrigin == null || cycleOrigin == Orientation.landscape) {
+          return (SessionOrientationMode.auto, null);
+        }
+        return (SessionOrientationMode.portrait, cycleOrigin);
+      case SessionOrientationMode.portrait:
+        if (cycleOrigin == null || cycleOrigin == Orientation.portrait) {
+          return (SessionOrientationMode.auto, null);
+        }
+        return (SessionOrientationMode.landscape, cycleOrigin);
+    }
+  }
+}
+
 class HostEndpoint {
   const HostEndpoint({
     required this.id,

@@ -52,6 +52,8 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
   KeyboardDeckMode? _keyboardMode;
   bool _muted = false;
   bool _fillScreen = false;
+  SessionOrientationMode _orientationMode = SessionOrientationMode.auto;
+  Orientation? _orientationCycleOrigin;
   bool _privacyMode = false;
   bool _lockAfterEnd = false;
   bool _blockRemoteInput = false;
@@ -319,17 +321,47 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
     }
   }
 
-  void _applyOrientation({required bool landscape}) {
-    if (landscape) {
-      SystemChrome.setPreferredOrientations(const [
-        DeviceOrientation.landscapeLeft,
-        DeviceOrientation.landscapeRight,
-      ]);
-    } else {
-      SystemChrome.setPreferredOrientations(const [
-        DeviceOrientation.portraitUp,
-      ]);
+  void _applyOrientationMode(
+    SessionOrientationMode mode, {
+    bool showToast = true,
+  }) {
+    final orientations = switch (mode) {
+      SessionOrientationMode.auto => const [
+          DeviceOrientation.portraitUp,
+          DeviceOrientation.landscapeLeft,
+          DeviceOrientation.landscapeRight,
+        ],
+      SessionOrientationMode.landscape => const [
+          DeviceOrientation.landscapeLeft,
+          DeviceOrientation.landscapeRight,
+        ],
+      SessionOrientationMode.portrait => const [
+          DeviceOrientation.portraitUp,
+        ],
+    };
+    SystemChrome.setPreferredOrientations(orientations);
+    if (mounted) {
+      setState(() => _orientationMode = mode);
+      if (showToast) {
+        _showTransientToast(AppStringsScope.of(context).t(mode.toastKey));
+      }
     }
+  }
+
+  void _cycleOrientationMode() {
+    final currentOrientation = MediaQuery.orientationOf(context);
+    final (nextMode, nextOrigin) = SessionOrientationMode.cycleNext(
+      currentMode: _orientationMode,
+      currentOrientation: currentOrientation,
+      cycleOrigin: _orientationCycleOrigin,
+    );
+    _orientationCycleOrigin = nextOrigin;
+    _applyOrientationMode(nextMode);
+  }
+
+  void _resetAutoOrientation() {
+    _orientationCycleOrigin = null;
+    _applyOrientationMode(SessionOrientationMode.auto);
   }
 
   Future<void> _initVideoSurface({
@@ -1314,8 +1346,7 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
             keyboardMode: _keyboardMode,
             showHud: _showHud,
             muted: _muted,
-            isLandscape:
-                MediaQuery.orientationOf(context) == Orientation.landscape,
+            orientationMode: _orientationMode,
             fillScreen: _fillScreen,
             privacyMode: _privacyMode,
             lockAfterEnd: _lockAfterEnd,
@@ -1349,11 +1380,8 @@ class _RemoteSessionScreenState extends ConsumerState<RemoteSessionScreen>
             },
             onToggleHud: () => setState(() => _showHud = !_showHud),
             onToggleMute: _toggleMute,
-            onToggleOrientation: () {
-              final currentlyLandscape =
-                  MediaQuery.orientationOf(context) == Orientation.landscape;
-              _applyOrientation(landscape: !currentlyLandscape);
-            },
+            onToggleOrientation: _cycleOrientationMode,
+            onResetAutoOrientation: _resetAutoOrientation,
             onToggleFillScreen: () {
               _zoomNotifier.value = 1.0;
               setState(() => _fillScreen = !_fillScreen);

@@ -23,7 +23,7 @@ class FloatingSessionDock extends StatefulWidget {
     required this.keyboardMode,
     required this.showHud,
     required this.muted,
-    required this.isLandscape,
+    required this.orientationMode,
     required this.fillScreen,
     required this.privacyMode,
     required this.lockAfterEnd,
@@ -38,6 +38,7 @@ class FloatingSessionDock extends StatefulWidget {
     required this.onToggleHud,
     required this.onToggleMute,
     required this.onToggleOrientation,
+    required this.onResetAutoOrientation,
     required this.onToggleFillScreen,
     required this.onTogglePrivacyMode,
     required this.onToggleLockAfterEnd,
@@ -59,7 +60,7 @@ class FloatingSessionDock extends StatefulWidget {
   final KeyboardDeckMode? keyboardMode;
   final bool showHud;
   final bool muted;
-  final bool isLandscape;
+  final SessionOrientationMode orientationMode;
   final bool fillScreen;
   final bool privacyMode;
   final bool lockAfterEnd;
@@ -75,6 +76,7 @@ class FloatingSessionDock extends StatefulWidget {
   final VoidCallback onToggleHud;
   final VoidCallback onToggleMute;
   final VoidCallback onToggleOrientation;
+  final VoidCallback onResetAutoOrientation;
   final VoidCallback onToggleFillScreen;
   final VoidCallback onTogglePrivacyMode;
   final VoidCallback onToggleLockAfterEnd;
@@ -377,13 +379,28 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
                                   },
                                 ),
                                 _actionTile(
-                                  icon: Icons.screen_rotation_rounded,
-                                  label: s.t('rotate'),
-                                  active: widget.isLandscape,
+                                  icon: switch (widget.orientationMode) {
+                                    SessionOrientationMode.auto =>
+                                      Icons.screen_rotation_rounded,
+                                    SessionOrientationMode.landscape =>
+                                      Icons.screen_lock_landscape_rounded,
+                                    SessionOrientationMode.portrait =>
+                                      Icons.screen_lock_portrait_rounded,
+                                  },
+                                  label: s.t(widget.orientationMode.l10nKey),
+                                  active: widget.orientationMode !=
+                                      SessionOrientationMode.auto,
                                   onTap: () {
                                     HapticFeedback.selectionClick();
                                     widget.onToggleOrientation();
                                   },
+                                  onLongPress: widget.orientationMode ==
+                                          SessionOrientationMode.auto
+                                      ? null
+                                      : () {
+                                          HapticFeedback.mediumImpact();
+                                          widget.onResetAutoOrientation();
+                                        },
                                 ),
                                 _actionTile(
                                   icon: widget.muted
@@ -597,10 +614,12 @@ class _FloatingSessionDockState extends State<FloatingSessionDock> {
     required String label,
     required bool active,
     required VoidCallback onTap,
+    VoidCallback? onLongPress,
   }) {
     return InkWell(
       borderRadius: BorderRadius.circular(12),
       onTap: onTap,
+      onLongPress: onLongPress,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
         decoration: BoxDecoration(
