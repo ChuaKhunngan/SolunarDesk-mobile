@@ -8,7 +8,7 @@
 
 `v1.0.0` · `Android 12+ (API 31)` · `Flutter + Rust` · `MPL-2.0`
 
-[Features](#features) · [Download & Installation](#download--installation) · [Architecture](#architecture) · [Build from Source](#build-from-source) · [License](#license)
+[SolunarDesk Desktop](https://chuakhunngan.github.io/SolunarDesk/) · [Features](#features) · [Download & Installation](#download--installation) · [Architecture](#architecture) · [Build from Source](#build-from-source) · [License](#license)
 
 </div>
 
@@ -16,7 +16,7 @@
 
 ## Overview
 
-**SolunarDesk Mobile** is an independent, clean-room Android viewer built with **Flutter** and **Rust** for connecting to SolunarDesk desktop hosts. Designed around a native Rust networking core and a zero-copy Android `MediaCodec` rendering pipeline, it delivers smooth 60–120 fps remote desktop sessions with post-quantum hybrid end-to-end encryption, hardware-first video decoding, and touch-native productivity and gaming controls.
+**SolunarDesk Mobile** is an independent, clean-room Android viewer built with **Flutter** and **Rust** for connecting to **[SolunarDesk Desktop](https://chuakhunngan.github.io/SolunarDesk/)** hosts. Designed around a native Rust networking core and a zero-copy Android `MediaCodec` rendering pipeline, it delivers smooth 60–120 fps remote desktop sessions with post-quantum hybrid end-to-end encryption, hardware-first video decoding, and touch-native productivity and gaming controls.
 
 <div align="center">
 
@@ -62,7 +62,7 @@ Pre-built signed APKs are available on the **Releases** page of this repository:
 
 ### Requirements
 - **Android 12 (API 31) or later**
-- **SolunarDesk Desktop** running on the remote Windows, macOS, or Linux host
+- **[SolunarDesk Desktop](https://chuakhunngan.github.io/SolunarDesk/)** installed and running on the remote Windows, macOS, or Linux host
 - *Windows Lock Screen Note*: Interacting with the Windows Secure Desktop (Lock Screen / UAC) requires the remote host to run SolunarDesk as an installed Windows Service or elevated administrator. Use the **Ctrl+Alt+Del** action in the Quick Controls sheet to bring up the login prompt.
 
 ---
