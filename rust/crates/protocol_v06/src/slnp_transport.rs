@@ -61,12 +61,12 @@ const MOBILE_HELLO_FLAGS: u8 = HELLO_FLAG_EXT_SACK | HELLO_FLAG_PQC_HYBRID;
 pub const ACK_FLAG_EXT_SACK: u8 = 1 << 0;
 pub const DATA_FLAG_EXPLICIT_NONCE: u8 = 1 << 2;
 
-const SUITE_X25519_MLKEM768: u8 = 0x02;
+pub(crate) const SUITE_X25519_MLKEM768: u8 = 0x02;
 const X25519_PK_LEN: usize = 32;
 const MLKEM768_EK_LEN: usize = 1184;
 const MLKEM768_CT_LEN: usize = 1088;
-const PQC_CLIENT_HELLO_LEN: usize = 1 + X25519_PK_LEN + MLKEM768_EK_LEN;
-const PQC_SERVER_HELLO_LEN: usize = 1 + X25519_PK_LEN + MLKEM768_CT_LEN;
+pub(crate) const PQC_CLIENT_HELLO_LEN: usize = 1 + X25519_PK_LEN + MLKEM768_EK_LEN;
+pub(crate) const PQC_SERVER_HELLO_LEN: usize = 1 + X25519_PK_LEN + MLKEM768_CT_LEN;
 const TRANSCRIPT_DOMAIN: &[u8] = b"SLNP-v2-PQC-HANDSHAKE";
 const HKDF_INFO_KEYS: &[u8] = b"SLNP-v2-X25519-MLKEM768|epoch-0|keys";
 
@@ -199,22 +199,22 @@ impl SackPayload {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-enum Direction {
+pub(crate) enum Direction {
     ClientToServer = 0,
     ServerToClient = 1,
 }
 
 #[derive(Clone)]
-struct SessionKeys {
-    c2s_key: [u8; 32],
-    c2s_salt: [u8; 4],
-    s2c_key: [u8; 32],
-    s2c_salt: [u8; 4],
+pub(crate) struct SessionKeys {
+    pub(crate) c2s_key: [u8; 32],
+    pub(crate) c2s_salt: [u8; 4],
+    pub(crate) s2c_key: [u8; 32],
+    pub(crate) s2c_salt: [u8; 4],
     transcript_hash: [u8; 32],
 }
 
 impl SessionKeys {
-    fn derive(ikm: &[u8], client_hello: &[u8], server_hello: &[u8]) -> Result<Self, ()> {
+    pub(crate) fn derive(ikm: &[u8], client_hello: &[u8], server_hello: &[u8]) -> Result<Self, ()> {
         let mut h = Sha256::new();
         h.update(TRANSCRIPT_DOMAIN);
         h.update((client_hello.len() as u32).to_le_bytes());
@@ -245,16 +245,25 @@ impl SessionKeys {
         })
     }
 
-    fn mix_lane_psk(&self, lane_id: u8, psk: &[u8; 32]) -> Self {
+    /// Matches `solunar-pulse::crypto::SessionKeyMaterial::mix_lane_psk` byte-for-byte.
+    pub(crate) fn mix_lane_psk(&self, lane_id: u8, psk: &[u8; 32]) -> Self {
+        let mut salt_hasher = Sha256::new();
+        salt_hasher.update(b"SLNP-v2-lane-psk");
+        salt_hasher.update(b"SLNP-v2-X25519-MLKEM768");
+        salt_hasher.update([0u8, lane_id]); // [epoch=0, lane_id]
+        salt_hasher.update(psk);
+        let salt = salt_hasher.finalize();
+
         let mut ikm = [0u8; 96];
         ikm[0..32].copy_from_slice(&self.c2s_key);
         ikm[32..64].copy_from_slice(&self.s2c_key);
         ikm[64..96].copy_from_slice(psk);
 
-        let hk = Hkdf::<Sha256>::new(Some(&self.transcript_hash), &ikm);
-        let info = [
-            b'S', b'L', b'N', b'P', b'-', b'L', b'A', b'N', b'E', b'-', lane_id,
-        ];
+        let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
+        let mut info = [0u8; 15];
+        info[..13].copy_from_slice(b"SLNP-v2-lane|");
+        info[13] = lane_id;
+        info[14] = 0; // key epoch 0
         let mut okm = [0u8; 72];
         let _ = hk.expand(&info, &mut okm);
 
@@ -276,7 +285,7 @@ impl SessionKeys {
         }
     }
 
-    fn cipher_for(&self, dir: Direction) -> ExplicitNonceCipher {
+    pub(crate) fn cipher_for(&self, dir: Direction) -> ExplicitNonceCipher {
         match dir {
             Direction::ClientToServer => ExplicitNonceCipher::new(&self.c2s_key, self.c2s_salt, 0),
             Direction::ServerToClient => ExplicitNonceCipher::new(&self.s2c_key, self.s2c_salt, 1),
@@ -284,7 +293,7 @@ impl SessionKeys {
     }
 }
 
-struct ExplicitNonceCipher {
+pub(crate) struct ExplicitNonceCipher {
     aead: Aes256Gcm,
     salt: [u8; 4],
     dir_bit: u8,
@@ -317,7 +326,7 @@ impl ExplicitNonceCipher {
         (nonce, aad)
     }
 
-    fn seal(&self, lane: u8, msg_id: u64, flags: u8, plain: &[u8]) -> Result<Vec<u8>, ()> {
+    pub(crate) fn seal(&self, lane: u8, msg_id: u64, flags: u8, plain: &[u8]) -> Result<Vec<u8>, ()> {
         let (nonce, aad) = self.build_nonce_and_aad(lane, msg_id, flags);
         self.aead
             .encrypt(
@@ -330,7 +339,7 @@ impl ExplicitNonceCipher {
             .map_err(|_| ())
     }
 
-    fn open(&self, lane: u8, msg_id: u64, flags: u8, ct: &[u8]) -> Result<Vec<u8>, ()> {
+    pub(crate) fn open(&self, lane: u8, msg_id: u64, flags: u8, ct: &[u8]) -> Result<Vec<u8>, ()> {
         let (nonce, aad) = self.build_nonce_and_aad(lane, msg_id, flags);
         self.aead
             .decrypt(
@@ -413,14 +422,14 @@ impl InputLaneCipher {
     }
 }
 
-struct PqcClientState {
+pub(crate) struct PqcClientState {
     x25519_sk: X25519StaticSecret,
     mlkem_dk: ml_kem_768::DecapsKey,
-    client_hello: Vec<u8>,
+    pub(crate) client_hello: Vec<u8>,
 }
 
 impl PqcClientState {
-    fn new() -> Result<Self, ()> {
+    pub(crate) fn new() -> Result<Self, ()> {
         let x25519_sk = X25519StaticSecret::random_from_rng(OsRng);
         let x25519_pk = X25519PublicKey::from(&x25519_sk);
         let (ek, dk) = ml_kem_768::KG::try_keygen().map_err(|_| ())?;
@@ -438,7 +447,7 @@ impl PqcClientState {
         })
     }
 
-    fn finish(&self, server_hello: &[u8]) -> Result<SessionKeys, ()> {
+    pub(crate) fn finish(&self, server_hello: &[u8]) -> Result<SessionKeys, ()> {
         if server_hello.len() != PQC_SERVER_HELLO_LEN || server_hello[0] != SUITE_X25519_MLKEM768 {
             return Err(());
         }
@@ -449,6 +458,9 @@ impl PqcClientState {
             .map_err(|_| ())?;
 
         let x_ss = self.x25519_sk.diffie_hellman(&X25519PublicKey::from(srv_x25519));
+        if !x_ss.was_contributory() {
+            return Err(());
+        }
         let ct = ml_kem_768::CipherText::try_from_bytes(ct_arr).map_err(|_| ())?;
         let ml_ss = self.mlkem_dk.try_decaps(&ct).map_err(|_| ())?;
 

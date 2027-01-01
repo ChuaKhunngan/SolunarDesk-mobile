@@ -320,6 +320,27 @@ pub fn encode_public_key_message(
     env.into_bytes()
 }
 
+/// `SupportedDecoding.hw_caps_mask` (field 9) bitmask matching `SolunarDesk-1.0.0`.
+pub const HW_CAP_H264: u32 = 1 << 0;
+pub const HW_CAP_H265: u32 = 1 << 1;
+pub const HW_CAP_AV1: u32 = 1 << 2;
+pub const HW_ASIC_H264: u32 = 1 << 8;
+pub const HW_ASIC_H265: u32 = 1 << 9;
+pub const HW_ASIC_AV1: u32 = 1 << 10;
+pub const HW_CAP_TIER_V2: u32 = 1 << 30;
+pub const HW_CAP_PROBED: u32 = 1 << 31;
+
+/// Mobile Android MediaCodec advertises 8-bit 4:2:0 hardware H.264/H.265/AV1
+/// while explicitly omitting 4:4:4 (`I444`) and 10-bit HDR/SDR bits.
+pub const MOBILE_HW_CAPS_MASK: u32 = HW_CAP_PROBED
+    | HW_CAP_TIER_V2
+    | HW_CAP_H264
+    | HW_ASIC_H264
+    | HW_CAP_H265
+    | HW_ASIC_H265
+    | HW_CAP_AV1
+    | HW_ASIC_AV1;
+
 #[allow(clippy::too_many_arguments)]
 pub fn encode_login_request(
     peer_id: &str,
@@ -351,6 +372,7 @@ pub fn encode_login_request(
     };
     dec.push_u32(4, prefer_num);
     dec.push_u32(6, 1); // ability_av1
+    dec.push_u32(9, MOBILE_HW_CAPS_MASK); // hw_caps_mask (SolunarDesk 1.0.0)
 
     let mut opt = WireWriter::new();
     if image_quality > 0 {
@@ -376,10 +398,14 @@ pub fn encode_login_request(
     if mute_remote_speakers {
         opt.push_u32(42, 2); // OPTION_MUTE_REMOTE_SPEAKERS_FIELD = Yes
     }
+    opt.push_u32(43, 1); // OPTION_HDR10_FIELD = SDR clip
     if scene_policy > 0 {
         opt.push_u32(44, scene_policy); // OPTION_SCENE_POLICY_FIELD
     }
+    opt.push_u32(46, 1); // OPTION_WIDE_GAMUT_P3_FIELD = sRGB
+    opt.push_u32(48, 1); // OPTION_VIEWER_HDR_CAP_FIELD = SDR-only
     opt.push_u32(59, 1); // OPTION_FRAME_PACING_FIELD = OFF (lowest latency on mobile)
+    opt.push_u32(60, 1); // OPTION_AUDIO_CHANNEL_MODE_FIELD = StereoStandard (2ch Opus)
     opt.push_u32(64, 2); // OPTION_ALLOW_8BIT_FALLBACK_FIELD = allow 8-bit NV12 for mobile HW decode
 
     let mut lr = WireWriter::new();
@@ -534,8 +560,12 @@ pub fn encode_option_message(
         opt.push_u32(42, if mute_spk { 2 } else { 1 });
     }
     if let Some(scene) = scene_policy {
+        opt.push_u32(43, 1); // mobile: SDR clip
         opt.push_u32(44, scene);
+        opt.push_u32(46, 1); // mobile: sRGB
+        opt.push_u32(48, 1); // mobile: SDR-only display cap
         opt.push_u32(59, 1); // mobile: lowest latency (no ClientPhasePacer)
+        opt.push_u32(60, 1); // mobile: StereoStandard (2ch Opus)
         opt.push_u32(64, 2); // mobile: allow 8-bit NV12 for HW MediaCodec
     }
     let mut misc = WireWriter::new();
@@ -1112,14 +1142,49 @@ mod tests {
         let lr_raw = env.read_bytes().unwrap();
         let mut lr = WireReader::new(lr_raw);
         let mut has_direct_input_lane = false;
+        let mut opt_bytes: Option<&[u8]> = None;
         while let Some((f, wt)) = lr.read_tag() {
-            if f == 20 && wt == WIRE_VARINT {
+            if f == 6 && wt == WIRE_LEN {
+                opt_bytes = Some(lr.read_bytes().unwrap());
+            } else if f == 20 && wt == WIRE_VARINT {
                 has_direct_input_lane = lr.read_varint().unwrap() != 0;
             } else {
                 lr.skip_field(wt).unwrap();
             }
         }
         assert!(has_direct_input_lane);
+
+        // Verify SolunarDesk 1.0.0 hw_caps_mask (field 9) and SDR/Stereo OptionMessage fields
+        let mut opt_r = WireReader::new(opt_bytes.expect("OptionMessage present"));
+        let mut hw_caps_mask = 0u32;
+        let mut hdr10 = 0u32;
+        let mut wide_p3 = 0u32;
+        let mut viewer_hdr = 0u32;
+        let mut audio_mode = 0u32;
+        while let Some((f, wt)) = opt_r.read_tag() {
+            match (f, wt) {
+                (10, WIRE_LEN) => {
+                    let mut dec_r = WireReader::new(opt_r.read_bytes().unwrap());
+                    while let Some((df, dwt)) = dec_r.read_tag() {
+                        if df == 9 && dwt == WIRE_VARINT {
+                            hw_caps_mask = dec_r.read_varint().unwrap() as u32;
+                        } else {
+                            dec_r.skip_field(dwt).unwrap();
+                        }
+                    }
+                }
+                (43, WIRE_VARINT) => hdr10 = opt_r.read_varint().unwrap() as u32,
+                (46, WIRE_VARINT) => wide_p3 = opt_r.read_varint().unwrap() as u32,
+                (48, WIRE_VARINT) => viewer_hdr = opt_r.read_varint().unwrap() as u32,
+                (60, WIRE_VARINT) => audio_mode = opt_r.read_varint().unwrap() as u32,
+                _ => opt_r.skip_field(wt).unwrap(),
+            }
+        }
+        assert_eq!(hw_caps_mask, MOBILE_HW_CAPS_MASK);
+        assert_eq!(hdr10, 1);
+        assert_eq!(wide_p3, 1);
+        assert_eq!(viewer_hdr, 1);
+        assert_eq!(audio_mode, 1);
 
         let mut pi = WireWriter::new();
         pi.push_string(2, "win-pc");

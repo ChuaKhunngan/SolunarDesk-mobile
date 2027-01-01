@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use crypto_box::aead::Aead;
 use crypto_box::{Nonce, PublicKey as BoxPublicKey, SalsaBox, SecretKey as BoxSecretKey};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::RngCore;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
@@ -29,8 +29,10 @@ use tokio_rustls::TlsConnector;
 use crate::framing::ProtocolTcpStream;
 use crate::kernel::TransportKind;
 use crate::signal::{EstablishedTransport, SignalError};
+use crate::slnp_transport::{Direction, PqcClientState, PQC_SERVER_HELLO_LEN, SUITE_X25519_MLKEM768};
 
-pub const DEFAULT_SIGNAL_V2_URL: &str = "wss://solunardesk.chuakhunngan.uk";
+pub const DEFAULT_SIGNAL_V2_URL: &str = "wss://solunardesk.chuakhunngan.uk/v2";
+const LEGACY_DEFAULT_SIGNAL_V2_URL: &str = "wss://solunardesk.chuakhunngan.uk";
 pub const DEFAULT_SIGNAL_V2_TCP_PORT: u16 = 21126;
 
 const SIGNAL_V2_MAGIC: [u8; 4] = *b"SSV2";
@@ -52,11 +54,17 @@ const FRAME_PING: u8 = 0x04;
 const FRAME_PONG: u8 = 0x05;
 const FRAME_QUERY_ONLINE: u8 = 0x06;
 const FRAME_ONLINE_RESULT: u8 = 0x07;
+const FRAME_AUTH_CHALLENGE: u8 = 0x08;
+const FRAME_REGISTER_OK: u8 = 0x09;
+const FRAME_REGISTER_ERR: u8 = 0x0a;
 
 const RELAY_CLIENT_PAIR: u8 = 0x11;
 const RELAY_OK: u8 = 0x00;
 
+const REG_SIG_DOMAIN: &[u8] = b"SOLUNAR_SIG_V2_REG:";
 const REPLY_SIG_DOMAIN: &[u8] = b"SOLUNAR_SIG_V2_REPLY:";
+const REPLY_SIG_DOMAIN_AGILE: &[u8] = b"SOLUNAR_SIG_V2_REPLY_AGILE:";
+const REPLY_KEM_MAGIC: [u8; 4] = *b"SRPY";
 const REPLY_KEM_BLOB_LEN: usize = 32 + 32 + 64;
 const V2_REPLY_PLAIN_MAGIC: [u8; 4] = *b"SVR2";
 
@@ -93,7 +101,10 @@ pub fn is_signal_v2_endpoint(addr: &str) -> bool {
 
 pub fn effective_signal_v2_endpoint(addr: &str) -> String {
     let s = addr.trim();
-    if s.is_empty() {
+    if s.is_empty()
+        || s.eq_ignore_ascii_case(LEGACY_DEFAULT_SIGNAL_V2_URL)
+        || s.eq_ignore_ascii_case("wss://solunardesk.chuakhunngan.uk/")
+    {
         DEFAULT_SIGNAL_V2_URL.to_string()
     } else if s.starts_with("wss://") || s.starts_with("ws://") {
         s.to_string()
@@ -320,6 +331,15 @@ fn take_u64_le(raw: &[u8], cur: &mut usize) -> Result<u64, &'static str> {
     Ok(u64::from_le_bytes(b))
 }
 
+pub(crate) fn build_register_sig_payload(id: &str, nonce: &[u8; 32], pk: &[u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(REG_SIG_DOMAIN.len() + 2 + id.len() + 32 + 32);
+    out.extend_from_slice(REG_SIG_DOMAIN);
+    put_u16_le(&mut out, id.as_bytes());
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(pk);
+    out
+}
+
 fn build_reply_sig_payload(
     from_id: &str,
     host_id: &str,
@@ -344,6 +364,103 @@ fn build_reply_sig_payload(
     out.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes());
     out.extend_from_slice(ciphertext);
     out
+}
+
+fn build_agile_reply_sig_payload(
+    suite_id: u8,
+    from_id: &str,
+    host_id: &str,
+    msg_id: u64,
+    req_kem_blob: &[u8],
+    resp_kem_blob: &[u8],
+    ciphertext: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        REPLY_SIG_DOMAIN_AGILE.len()
+            + 1
+            + 2 + from_id.len()
+            + 2 + host_id.len()
+            + 8
+            + 4 + req_kem_blob.len()
+            + 4 + resp_kem_blob.len()
+            + 4 + ciphertext.len(),
+    );
+    out.extend_from_slice(REPLY_SIG_DOMAIN_AGILE);
+    out.push(suite_id);
+    put_u16_le(&mut out, from_id.as_bytes());
+    put_u16_le(&mut out, host_id.as_bytes());
+    out.extend_from_slice(&msg_id.to_le_bytes());
+    out.extend_from_slice(&(req_kem_blob.len() as u32).to_le_bytes());
+    out.extend_from_slice(req_kem_blob);
+    out.extend_from_slice(&(resp_kem_blob.len() as u32).to_le_bytes());
+    out.extend_from_slice(resp_kem_blob);
+    out.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes());
+    out.extend_from_slice(ciphertext);
+    out
+}
+
+/// Verifies the host's Ed25519 signature over the crypto-agile Signal v2 reply transcript
+/// and decrypts the `SVR2` reply payload with FIPS 203 (`X25519 + ML-KEM-768`) + AES-256-GCM.
+pub(crate) fn open_pqc_host_reply(
+    req_from_id: &str,
+    expected_host_id: &str,
+    req_msg_id: u64,
+    pqc_client: &PqcClientState,
+    reply: &SignalEnvelope,
+) -> Result<(V2ReplyPayload, [u8; 32]), SignalError> {
+    if reply.from_id != expected_host_id || reply.to_id != req_from_id {
+        return Err(SignalError::PeerRejected(format!(
+            "signal v2 reply routing mismatch (from={}, to={})",
+            reply.from_id, reply.to_id
+        )));
+    }
+    if reply.suite_id != SUITE_X25519_MLKEM768 {
+        return Err(SignalError::PeerRejected(format!(
+            "signal v2 reply suite mismatch (expected {}, got {})",
+            SUITE_X25519_MLKEM768, reply.suite_id
+        )));
+    }
+    let expected_len = REPLY_KEM_MAGIC.len() + PQC_SERVER_HELLO_LEN + 32 + 64;
+    if !reply.kem_blob.starts_with(&REPLY_KEM_MAGIC) || reply.kem_blob.len() != expected_len {
+        return Err(SignalError::PeerRejected(format!(
+            "signal v2 invalid FIPS 203 reply kem_blob (len={}, expected {expected_len})",
+            reply.kem_blob.len()
+        )));
+    }
+    let sh_start = REPLY_KEM_MAGIC.len();
+    let sh_end = sh_start + PQC_SERVER_HELLO_LEN;
+    let pk_end = sh_end + 32;
+    let server_hello = &reply.kem_blob[sh_start..sh_end];
+    let mut host_sign_pk = [0u8; 32];
+    host_sign_pk.copy_from_slice(&reply.kem_blob[sh_end..pk_end]);
+    let mut sig_bytes = [0u8; 64];
+    sig_bytes.copy_from_slice(&reply.kem_blob[pk_end..]);
+
+    let vk = VerifyingKey::from_bytes(&host_sign_pk)
+        .map_err(|_| SignalError::PeerRejected("invalid host Ed25519 key".to_string()))?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let transcript = build_agile_reply_sig_payload(
+        SUITE_X25519_MLKEM768,
+        req_from_id,
+        expected_host_id,
+        req_msg_id,
+        &pqc_client.client_hello,
+        server_hello,
+        &reply.ciphertext,
+    );
+    vk.verify(&transcript, &sig)
+        .map_err(|_| SignalError::PeerRejected("host Signal v2 PQC signature invalid".to_string()))?;
+
+    let km = pqc_client
+        .finish(server_hello)
+        .map_err(|_| SignalError::PeerRejected("signal v2 FIPS 203 decaps failed".to_string()))?;
+    let plain = km
+        .cipher_for(Direction::ServerToClient)
+        .open(0, req_msg_id, SUITE_X25519_MLKEM768, &reply.ciphertext)
+        .map_err(|_| SignalError::PeerRejected("signal v2 FIPS 203 decrypt failed".to_string()))?;
+    let decoded = V2ReplyPayload::decode(&plain)
+        .map_err(|e| SignalError::PeerRejected(format!("signal v2 payload decode: {e}")))?;
+    Ok((decoded, host_sign_pk))
 }
 
 /// Verifies the host's Ed25519 signature over the Signal v2 reply transcript and
@@ -715,11 +832,148 @@ impl V2Conn {
     }
 
     async fn write_register(&mut self, id: &str) -> Result<(), SignalError> {
-        let mut frame = Vec::with_capacity(3 + id.len());
+        // 1) Request fresh 32-byte auth challenge nonce.
+        self.send_binary(&[FRAME_AUTH_CHALLENGE]).await?;
+
+        // 2) Read [FRAME_AUTH_CHALLENGE][32B nonce], skipping keepalive pongs.
+        let nonce: [u8; 32] = timeout(V2_REPLY_TIMEOUT, async {
+            loop {
+                match self {
+                    Self::Tcp(s) => {
+                        let tag = s.read_u8().await?;
+                        match tag {
+                            FRAME_PONG => continue,
+                            FRAME_AUTH_CHALLENGE => {
+                                let mut n = [0u8; 32];
+                                s.read_exact(&mut n).await?;
+                                return Ok(n);
+                            }
+                            other => {
+                                return Err(SignalError::PeerRejected(format!(
+                                    "unexpected signal v2 auth challenge tag {other:#x}"
+                                )));
+                            }
+                        }
+                    }
+                    Self::Ws(ws) => {
+                        let data = ws.recv_message().await?;
+                        if data.is_empty() || data == b"pong" || data[0] == FRAME_PONG {
+                            continue;
+                        }
+                        if data[0] == FRAME_AUTH_CHALLENGE && data.len() == 33 {
+                            let mut n = [0u8; 32];
+                            n.copy_from_slice(&data[1..33]);
+                            return Ok(n);
+                        }
+                        return Err(SignalError::PeerRejected(format!(
+                            "unexpected WSS auth challenge frame tag={:#x} len={}",
+                            data[0],
+                            data.len()
+                        )));
+                    }
+                    Self::Wss(ws) => {
+                        let data = ws.recv_message().await?;
+                        if data.is_empty() || data == b"pong" || data[0] == FRAME_PONG {
+                            continue;
+                        }
+                        if data[0] == FRAME_AUTH_CHALLENGE && data.len() == 33 {
+                            let mut n = [0u8; 32];
+                            n.copy_from_slice(&data[1..33]);
+                            return Ok(n);
+                        }
+                        return Err(SignalError::PeerRejected(format!(
+                            "unexpected WSS auth challenge frame tag={:#x} len={}",
+                            data[0],
+                            data.len()
+                        )));
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| SignalError::Timeout)??;
+
+        // 3) Sign registration transcript with ephemeral viewer Ed25519 key.
+        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let pk = sk.verifying_key().to_bytes();
+        let sig_payload = build_register_sig_payload(id, &nonce, &pk);
+        let sig = sk.sign(&sig_payload);
+
+        // 4) Send authenticated FRAME_REGISTER: [0x01][u16 BE id_len][id][32B pk][64B sig].
+        let mut frame = Vec::with_capacity(3 + id.len() + 32 + 64);
         frame.push(FRAME_REGISTER);
         frame.extend_from_slice(&(id.len() as u16).to_be_bytes());
         frame.extend_from_slice(id.as_bytes());
-        self.send_binary(&frame).await
+        frame.extend_from_slice(&pk);
+        frame.extend_from_slice(&sig.to_bytes());
+        self.send_binary(&frame).await?;
+
+        // 5) Wait for server confirmation (FRAME_REGISTER_OK / FRAME_REGISTER_ERR).
+        timeout(V2_REPLY_TIMEOUT, async {
+            loop {
+                match self {
+                    Self::Tcp(s) => {
+                        let tag = s.read_u8().await?;
+                        match tag {
+                            FRAME_PONG => continue,
+                            FRAME_REGISTER_OK => return Ok(()),
+                            FRAME_REGISTER_ERR => {
+                                return Err(SignalError::PeerRejected(
+                                    "signal v2 server rejected authenticated registration".to_string(),
+                                ));
+                            }
+                            other => {
+                                return Err(SignalError::PeerRejected(format!(
+                                    "unexpected signal v2 register ack tag {other:#x}"
+                                )));
+                            }
+                        }
+                    }
+                    Self::Ws(ws) => {
+                        let data = ws.recv_message().await?;
+                        if data.is_empty() || data == b"pong" || data[0] == FRAME_PONG {
+                            continue;
+                        }
+                        match data[0] {
+                            FRAME_REGISTER_OK => return Ok(()),
+                            FRAME_REGISTER_ERR => {
+                                return Err(SignalError::PeerRejected(
+                                    "signal v2 server rejected authenticated registration".to_string(),
+                                ));
+                            }
+                            other => {
+                                return Err(SignalError::PeerRejected(format!(
+                                    "unexpected WSS register ack tag {other:#x}"
+                                )));
+                            }
+                        }
+                    }
+                    Self::Wss(ws) => {
+                        let data = ws.recv_message().await?;
+                        if data.is_empty() || data == b"pong" || data[0] == FRAME_PONG {
+                            continue;
+                        }
+                        match data[0] {
+                            FRAME_REGISTER_OK => return Ok(()),
+                            FRAME_REGISTER_ERR => {
+                                return Err(SignalError::PeerRejected(
+                                    "signal v2 server rejected authenticated registration".to_string(),
+                                ));
+                            }
+                            other => {
+                                return Err(SignalError::PeerRejected(format!(
+                                    "unexpected WSS register ack tag {other:#x}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| SignalError::Timeout)??;
+
+        Ok(())
     }
 
     async fn write_envelope(&mut self, env: &SignalEnvelope) -> Result<(), SignalError> {
@@ -1146,12 +1400,12 @@ pub async fn try_establish_signal_v2(
 
     let msg_id = now_ms();
     let mut rng = rand::rngs::OsRng;
+    let base_tag: u32 = rng.next_u32();
     let rand_tag: u32 = rng.next_u32();
-    let viewer_id = format!("sdm-v:{rand_tag:08x}");
+    // Contains `:c:` so the Signal v2 server treats this viewer ID as ephemeral
+    // and never inserts it into its persistent ID ownership table.
+    let viewer_id = format!("sdm-{base_tag:08x}:c:{rand_tag:08x}");
     conn.write_register(&viewer_id).await?;
-
-    let ctrl_sk = BoxSecretKey::generate(&mut rng);
-    let ctrl_pk = *ctrl_sk.public_key().as_bytes();
 
     let controller_udp_csv = prepared_udp
         .as_ref()
@@ -1164,15 +1418,27 @@ pub async fn try_establish_signal_v2(
         })
         .unwrap_or_default();
 
+    // Prefer FIPS 203 hybrid X25519 + ML-KEM-768 (matching SolunarDesk 1.0.0 default),
+    // with automatic classical X25519 fallback.
+    let pqc_client = PqcClientState::new().ok();
+    let (suite_id, kem_blob, classical_keys) = match pqc_client.as_ref() {
+        Some(pqc) => (SUITE_X25519_MLKEM768, pqc.client_hello.clone(), None),
+        None => {
+            let ctrl_sk = BoxSecretKey::generate(&mut rng);
+            let ctrl_pk = *ctrl_sk.public_key().as_bytes();
+            (SUITE_X25519, ctrl_pk.to_vec(), Some((ctrl_pk, ctrl_sk)))
+        }
+    };
+
     let req = SignalEnvelope {
         to_id: peer_id.to_string(),
         from_id: viewer_id.clone(),
         msg_id,
         ts_ms: msg_id,
         ttl_ms: 5_000,
-        suite_id: SUITE_X25519,
+        suite_id,
         sig_alg: SIG_ALG_ED25519,
-        kem_blob: ctrl_pk.to_vec(),
+        kem_blob,
         ciphertext: controller_udp_csv.into_bytes(),
     };
     conn.write_envelope(&req).await?;
@@ -1184,8 +1450,13 @@ pub async fn try_establish_signal_v2(
         return Ok(None);
     };
 
-    let (payload, host_sign_pk) =
-        open_x25519_host_reply(&viewer_id, peer_id, msg_id, &ctrl_pk, &ctrl_sk, &reply)?;
+    let (payload, host_sign_pk) = match (pqc_client.as_ref(), classical_keys.as_ref()) {
+        (Some(pqc), _) => open_pqc_host_reply(&viewer_id, peer_id, msg_id, pqc, &reply)?,
+        (None, Some((ctrl_pk, ctrl_sk))) => {
+            open_x25519_host_reply(&viewer_id, peer_id, msg_id, ctrl_pk, ctrl_sk, &reply)?
+        }
+        (None, None) => unreachable!(),
+    };
 
     if !force_relay {
         let udp_candidates = extract_udp_candidates(&payload.direct_endpoints);
@@ -1396,5 +1667,128 @@ mod tests {
         assert!(is_fake_tun_ip("198.19.255.254".parse().unwrap()));
         assert!(!is_fake_tun_ip("192.168.1.10".parse().unwrap()));
         assert!(!is_fake_tun_ip("10.0.2.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn effective_endpoint_migrates_legacy_default_to_v2() {
+        assert_eq!(effective_signal_v2_endpoint(""), DEFAULT_SIGNAL_V2_URL);
+        assert_eq!(
+            effective_signal_v2_endpoint(LEGACY_DEFAULT_SIGNAL_V2_URL),
+            DEFAULT_SIGNAL_V2_URL
+        );
+        assert_eq!(
+            effective_signal_v2_endpoint(&format!("{LEGACY_DEFAULT_SIGNAL_V2_URL}/")),
+            DEFAULT_SIGNAL_V2_URL
+        );
+        assert_eq!(
+            effective_signal_v2_endpoint("tcp://127.0.0.1:21126"),
+            "tcp://127.0.0.1:21126"
+        );
+    }
+
+    #[test]
+    fn register_sig_payload_matches_desktop_1_0_0_spec() {
+        let nonce = [0x11u8; 32];
+        let pk = [0x22u8; 32];
+        let id = "sdm-00112233:c:44556677";
+        let p = build_register_sig_payload(id, &nonce, &pk);
+        assert!(p.starts_with(b"SOLUNAR_SIG_V2_REG:"));
+        let off = b"SOLUNAR_SIG_V2_REG:".len();
+        assert_eq!(&p[off..off + 2], &(id.len() as u16).to_le_bytes());
+        assert_eq!(&p[off + 2..off + 2 + id.len()], id.as_bytes());
+        assert_eq!(&p[off + 2 + id.len()..off + 2 + id.len() + 32], &nonce);
+        assert_eq!(&p[off + 2 + id.len() + 32..], &pk);
+    }
+
+    #[test]
+    fn fips203_pqc_reply_verify_decrypt_and_tamper_rejection() {
+        use fips203::ml_kem_768;
+        use fips203::traits::{Encaps, SerDes};
+        use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
+
+        let pqc_cli = PqcClientState::new().unwrap();
+        let mut rng = rand::rngs::OsRng;
+        let host_sign_sk = SigningKey::generate(&mut rng);
+        let host_sign_pk = host_sign_sk.verifying_key().to_bytes();
+
+        // Simulate SolunarDesk 1.0.0 host PqcServerHandshake::respond
+        let cli_x: [u8; 32] = pqc_cli.client_hello[1..33].try_into().unwrap();
+        let ek_arr: [u8; 1184] = pqc_cli.client_hello[33..].try_into().unwrap();
+        let ek = ml_kem_768::EncapsKey::try_from_bytes(ek_arr).unwrap();
+        let (ml_ss, ct) = ek.try_encaps().unwrap();
+        let srv_x_sk = X25519StaticSecret::random_from_rng(rng);
+        let srv_x_pk = X25519PublicKey::from(&srv_x_sk);
+        let x_ss = srv_x_sk.diffie_hellman(&X25519PublicKey::from(cli_x));
+
+        let mut server_hello = Vec::with_capacity(PQC_SERVER_HELLO_LEN);
+        server_hello.push(SUITE_X25519_MLKEM768);
+        server_hello.extend_from_slice(srv_x_pk.as_bytes());
+        server_hello.extend_from_slice(&ct.into_bytes());
+
+        let mut ikm = [0u8; 64];
+        ikm[0..32].copy_from_slice(x_ss.as_bytes());
+        ikm[32..64].copy_from_slice(&ml_ss.into_bytes());
+        let srv_km =
+            crate::slnp_transport::SessionKeys::derive(&ikm, &pqc_cli.client_hello, &server_hello)
+                .unwrap();
+
+        let eps = b"udp://192.168.1.20:51000,tcp://192.168.1.20:51001";
+        let mut plain = Vec::new();
+        plain.extend_from_slice(&V2_REPLY_PLAIN_MAGIC);
+        plain.extend_from_slice(&0u16.to_le_bytes());
+        plain.extend_from_slice(&(eps.len() as u16).to_le_bytes());
+        plain.extend_from_slice(eps);
+
+        let ciphertext = srv_km
+            .cipher_for(Direction::ServerToClient)
+            .seal(0, 2026, SUITE_X25519_MLKEM768, &plain)
+            .unwrap();
+        let transcript = build_agile_reply_sig_payload(
+            SUITE_X25519_MLKEM768,
+            "sdm-1:c:2",
+            "host-pqc",
+            2026,
+            &pqc_cli.client_hello,
+            &server_hello,
+            &ciphertext,
+        );
+        let sig = host_sign_sk.sign(&transcript);
+
+        let mut kem_blob = Vec::with_capacity(4 + server_hello.len() + 32 + 64);
+        kem_blob.extend_from_slice(&REPLY_KEM_MAGIC);
+        kem_blob.extend_from_slice(&server_hello);
+        kem_blob.extend_from_slice(&host_sign_pk);
+        kem_blob.extend_from_slice(&sig.to_bytes());
+
+        let reply = SignalEnvelope {
+            to_id: "sdm-1:c:2".to_string(),
+            from_id: "host-pqc".to_string(),
+            msg_id: 2027,
+            ts_ms: 2027,
+            ttl_ms: 5_000,
+            suite_id: SUITE_X25519_MLKEM768,
+            sig_alg: SIG_ALG_ED25519,
+            kem_blob,
+            ciphertext,
+        };
+
+        let (decoded, verified_pk) =
+            open_pqc_host_reply("sdm-1:c:2", "host-pqc", 2026, &pqc_cli, &reply).unwrap();
+        assert_eq!(verified_pk, host_sign_pk);
+        assert_eq!(
+            decoded.direct_endpoints,
+            vec!["udp://192.168.1.20:51000", "tcp://192.168.1.20:51001"]
+        );
+
+        // Tampered ciphertext must be rejected
+        let mut bad = reply.clone();
+        let last = bad.ciphertext.len() - 1;
+        bad.ciphertext[last] ^= 0x01;
+        assert!(open_pqc_host_reply("sdm-1:c:2", "host-pqc", 2026, &pqc_cli, &bad).is_err());
+
+        // Suite downgrade must be rejected
+        let mut downgrade = reply.clone();
+        downgrade.suite_id = SUITE_X25519;
+        assert!(open_pqc_host_reply("sdm-1:c:2", "host-pqc", 2026, &pqc_cli, &downgrade).is_err());
     }
 }

@@ -211,6 +211,17 @@ class ViewerSettingsNotifier extends StateNotifier<ViewerSettings> {
   }
 
   static const _kSettingsKey = 'solunardesk.viewer_settings.v1';
+  static const _kLegacySignalUrl = 'wss://solunardesk.chuakhunngan.uk';
+  static const _kCurrentSignalUrl = 'wss://solunardesk.chuakhunngan.uk/v2';
+
+  static String _migrateSignalServer(String raw) {
+    final trimmed = raw.trim();
+    final lower = trimmed.toLowerCase();
+    if (lower == _kLegacySignalUrl || lower == '$_kLegacySignalUrl/') {
+      return _kCurrentSignalUrl;
+    }
+    return trimmed;
+  }
 
   Future<void> _hydrate() async {
     try {
@@ -218,6 +229,8 @@ class ViewerSettingsNotifier extends StateNotifier<ViewerSettings> {
       final raw = prefs.getString(_kSettingsKey);
       if (raw == null || raw.isEmpty) return;
       final map = jsonDecode(raw) as Map<String, dynamic>;
+      final savedSignal = (map['signalServer'] as String?) ?? '';
+      final migratedSignal = _migrateSignalServer(savedSignal);
       state = ViewerSettings(
         themeMode: ThemeMode.values[(map['themeMode'] as int? ?? 2)
             .clamp(0, ThemeMode.values.length - 1)],
@@ -227,7 +240,7 @@ class ViewerSettingsNotifier extends StateNotifier<ViewerSettings> {
         touchMode: TouchInputMode.values[
             (map['touchMode'] as int? ?? TouchInputMode.directTouch.index)
             .clamp(0, TouchInputMode.values.length - 1)],
-        signalServer: (map['signalServer'] as String?) ?? '',
+        signalServer: migratedSignal,
         preferHardwareDecode: map['preferHardwareDecode'] as bool? ?? true,
         keepScreenOn: map['keepScreenOn'] as bool? ?? true,
         muteAudioByDefault: map['muteAudioByDefault'] as bool? ?? false,
@@ -238,6 +251,9 @@ class ViewerSettingsNotifier extends StateNotifier<ViewerSettings> {
         lockAfterSessionEnd: map['lockAfterSessionEnd'] as bool? ?? false,
         muteRemoteSpeakers: map['muteRemoteSpeakers'] as bool? ?? false,
       );
+      if (migratedSignal != savedSignal) {
+        _persist();
+      }
     } catch (_) {
       // Safe fallback in headless tests.
     }
@@ -288,7 +304,7 @@ class ViewerSettingsNotifier extends StateNotifier<ViewerSettings> {
   }
 
   void setSignalServer(String server) {
-    state = state.copyWith(signalServer: server.trim());
+    state = state.copyWith(signalServer: _migrateSignalServer(server));
     _persist();
   }
 
