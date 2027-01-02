@@ -337,10 +337,17 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
         } else {
             ""
         };
+        // Never send the legacy 0.6.x hbbs public key (`DEFAULT_SIGNAL_KEY`) as a
+        // Signal v2 access secret (`0x0b`); public Signal v2 uses open `0x01` registration.
+        let v2_access_key = if cfg.signal_key.trim() == crate::kernel::DEFAULT_SIGNAL_KEY {
+            ""
+        } else {
+            cfg.signal_key.trim()
+        };
         match crate::signal_v2::try_establish_signal_v2(
             &cfg.target,
             v2_addr,
-            &cfg.signal_key,
+            v2_access_key,
             cfg.force_relay,
         )
         .await
@@ -354,7 +361,13 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
                 }
             }
             Err(err) => {
-                if explicit_v2 {
+                let is_definitive_v2_err = explicit_v2
+                    || matches!(
+                        &err,
+                        SignalError::PeerRejected(_) | SignalError::RelayRefused(_)
+                    )
+                    || matches!(&err, SignalError::Connect { addr, .. } if addr == &cfg.target);
+                if is_definitive_v2_err {
                     return Err(err);
                 }
                 v2_err = Some(err);
