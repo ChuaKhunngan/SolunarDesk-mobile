@@ -88,37 +88,59 @@ Flutter UI (Dart / Riverpod)
 
 ### Prerequisites
 - Flutter SDK (Dart `>=3.4.0`)
-- Rust toolchain with `cargo-ndk` and Android targets (`aarch64-linux-android`, `x86_64-linux-android`)
-- Android SDK (API 36) & Android NDK (`28.2.13676358`)
+- Rust toolchain with [`cargo-ndk`](https://github.com/bbqsrc/cargo-ndk) and Android targets:
+  ```bash
+  cargo install cargo-ndk
+  rustup target add aarch64-linux-android x86_64-linux-android
+  ```
+- Android SDK (API 36) & Android NDK (r28+)
 - JDK 17
 
 ### Build Steps
 
+1. **Install Flutter dependencies**
+   ```bash
+   flutter pub get
+   ```
+
+2. **Build the Rust native core**
+   ```bash
+   cargo ndk \
+     -t arm64-v8a \
+     -t x86_64 \
+     -o android/app/src/main/jniLibs \
+     build --manifest-path rust/Cargo.toml -p mobile_core --release
+   ```
+
+3. **Build the Android APK**
+   ```bash
+   # Split-ABI APKs (arm64-v8a and x86_64)
+   flutter build apk --release --split-per-abi
+
+   # Or a single universal APK
+   flutter build apk --release
+   ```
+
+### Running Tests
+
 ```bash
-# 1. Activate toolchain environment (if using the project's isolated setup)
-source scripts/activate_env.sh
-
-# 2. Run Rust and Flutter verification suites
-(cd rust && cargo test --offline --workspace)
-flutter analyze --no-pub --no-fatal-infos
-flutter test --no-pub
-
-# 3. Build split-ABI and universal release APKs + SHA256SUMS into dist/
-bash scripts/build_github_release.sh
+(cd rust && cargo test --workspace)
+flutter analyze
+flutter test
 ```
 
-### Release Signing
+### Signing Release Builds (Optional)
 
-`android/app/build.gradle.kts` signs release builds automatically when `android/key.properties` (excluded from Git) is present:
+To sign release APKs with your own keystore, create `android/key.properties` (gitignored):
 
 ```properties
-storeFile=/absolute/path/to/release.jks
+storeFile=/path/to/your-release.jks
 storePassword=your-store-password
-keyAlias=solunardesk
+keyAlias=your-key-alias
 keyPassword=your-key-password
 ```
 
-Alternatively, pass `SOLUNAR_KEYSTORE_PATH`, `SOLUNAR_KEYSTORE_PASSWORD`, `SOLUNAR_KEY_ALIAS`, and `SOLUNAR_KEY_PASSWORD` as environment variables.
+Alternatively, supply `SOLUNAR_KEYSTORE_PATH`, `SOLUNAR_KEYSTORE_PASSWORD`, `SOLUNAR_KEY_ALIAS`, and `SOLUNAR_KEY_PASSWORD` as environment variables. Without signing configuration, Gradle falls back to the default debug keystore.
 
 ---
 
