@@ -24,14 +24,18 @@ const PUNCH_MTU_PROBE: [u8; 4] = *b"RDM?";
 const PUNCH_MTU_ACK: [u8; 4] = *b"RDM!";
 const PUNCH_MTU_PACKET_LEN: usize = 1200;
 
-const STUN_PROBE_TIMEOUT: Duration = Duration::from_millis(900);
-const STUN_MULTI_DRAIN: Duration = Duration::from_millis(220);
+const STUN_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+const STUN_MULTI_DRAIN: Duration = Duration::from_millis(250);
+const STUN_RETRANSMIT_INTERVAL: Duration = Duration::from_millis(350);
+const STUN_MAX_RETRANSMITS: usize = 2;
 const LAN_HEAD_START: Duration = Duration::from_millis(400);
 const PHASE1_EXACT_DURATION: Duration = Duration::from_millis(350);
 const MTU_VERIFY_FALLBACK_WINDOW: Duration = Duration::from_millis(1200);
 
-const STUN_EXTRA_SAMPLE_SOCKETS: usize = 3;
-const HARD_NAT_EXTRA_SOCKETS: usize = 12;
+const STUN_EXTRA_SAMPLE_SOCKETS: usize = 7;
+const HARD_NAT_EXTRA_SOCKETS: usize = 24;
+
+const PUBLIC_DNS_SERVERS: &[&str] = &["223.5.5.5:53", "1.1.1.1:53", "8.8.8.8:53"];
 
 pub const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun.cloudflare.com:3478",
@@ -303,6 +307,131 @@ fn discover_outbound_global_v6() -> Option<Ipv6Addr> {
     None
 }
 
+/// Builds a minimal RFC 1035 UDP DNS A-record query for `host`.
+pub(crate) fn encode_dns_a_query(tx_id: u16, host: &str) -> Option<Vec<u8>> {
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&tx_id.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // standard query, RD=1
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+    for label in host.trim_end_matches('.').split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return None;
+        }
+        pkt.push(bytes.len() as u8);
+        pkt.extend_from_slice(bytes);
+    }
+    pkt.push(0); // root label
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE=A
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS=IN
+    Some(pkt)
+}
+
+/// Parses IPv4 A records from a raw RFC 1035 UDP DNS response, ignoring Fake-IPs (`198.18.0.0/15`).
+pub(crate) fn decode_dns_a_response(raw: &[u8], expected_tx_id: u16) -> Vec<Ipv4Addr> {
+    if raw.len() < 12 {
+        return Vec::new();
+    }
+    let tx_id = u16::from_be_bytes([raw[0], raw[1]]);
+    let flags = u16::from_be_bytes([raw[2], raw[3]]);
+    if tx_id != expected_tx_id || (flags & 0x8000) == 0 || (flags & 0x000F) != 0 {
+        return Vec::new();
+    }
+    let qdcount = u16::from_be_bytes([raw[4], raw[5]]) as usize;
+    let ancount = u16::from_be_bytes([raw[6], raw[7]]) as usize;
+
+    fn skip_name(buf: &[u8], mut off: usize) -> Option<usize> {
+        let mut hops = 0usize;
+        while off < buf.len() && hops < 64 {
+            let len = buf[off];
+            if len == 0 {
+                return Some(off + 1);
+            }
+            if (len & 0xC0) == 0xC0 {
+                if off + 1 >= buf.len() {
+                    return None;
+                }
+                return Some(off + 2);
+            }
+            off += 1 + (len as usize);
+            hops += 1;
+        }
+        None
+    }
+
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_name(raw, off) else {
+            return Vec::new();
+        };
+        off = next + 4;
+        if off > raw.len() {
+            return Vec::new();
+        }
+    }
+
+    let mut ips = Vec::new();
+    for _ in 0..ancount {
+        let Some(next) = skip_name(raw, off) else {
+            break;
+        };
+        off = next;
+        if off + 10 > raw.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([raw[off], raw[off + 1]]);
+        let rclass = u16::from_be_bytes([raw[off + 2], raw[off + 3]]);
+        let rdlen = u16::from_be_bytes([raw[off + 8], raw[off + 9]]) as usize;
+        off += 10;
+        if off + rdlen > raw.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            let ip = Ipv4Addr::new(raw[off], raw[off + 1], raw[off + 2], raw[off + 3]);
+            if !ip.is_unspecified() && !is_fake_tun_ip(IpAddr::V4(ip)) && !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+        off += rdlen;
+    }
+    ips
+}
+
+/// Resolves `host` via direct UDP A-record queries to public DNS servers (`223.5.5.5`, `1.1.1.1`, `8.8.8.8`),
+/// bypassing TUN proxy Fake-IP DNS hijackers (`198.18.0.0/15`).
+async fn resolve_a_via_public_dns(host: &str) -> Vec<Ipv4Addr> {
+    let mut tx_bytes = [0u8; 2];
+    rand::rngs::OsRng.fill_bytes(&mut tx_bytes);
+    let tx_id = u16::from_be_bytes(tx_bytes);
+    let Some(query) = encode_dns_a_query(tx_id, host) else {
+        return Vec::new();
+    };
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+        return Vec::new();
+    };
+    for &dns in PUBLIC_DNS_SERVERS {
+        let _ = sock.send_to(&query, dns).await;
+    }
+    let mut buf = [0u8; 512];
+    let deadline = Instant::now() + Duration::from_millis(350);
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        if rem.is_zero() {
+            break;
+        }
+        let Ok(Ok((n, _))) = timeout(rem, sock.recv_from(&mut buf)).await else {
+            break;
+        };
+        let ips = decode_dns_a_response(&buf[..n], tx_id);
+        if !ips.is_empty() {
+            return ips;
+        }
+    }
+    Vec::new()
+}
+
 async fn resolve_stun_servers() -> Vec<SocketAddr> {
     let mut resolved = Vec::new();
     let mut set = JoinSet::new();
@@ -313,6 +442,16 @@ async fn resolve_stun_servers() -> Vec<SocketAddr> {
                 for sa in addrs {
                     if sa.is_ipv4() && !sa.ip().is_unspecified() && !is_fake_tun_ip(sa.ip()) {
                         out.push(sa);
+                    }
+                }
+            }
+            // If OS DNS returned only Fake-IPs (198.18.0.0/15) or timed out, bypass via raw UDP DNS.
+            if out.is_empty() {
+                if let Some((host, port_s)) = entry.rsplit_once(':') {
+                    if let Ok(port) = port_s.parse::<u16>() {
+                        for ip in resolve_a_via_public_dns(host).await {
+                            out.push(SocketAddr::new(IpAddr::V4(ip), port));
+                        }
                     }
                 }
             }
@@ -363,26 +502,51 @@ async fn probe_socket_stun(
     let mut out = Vec::new();
     let mut buf = [0u8; 512];
     let mut deadline = Instant::now() + wait;
+    let mut retransmits = 0usize;
+    let mut next_retransmit = Instant::now() + STUN_RETRANSMIT_INTERVAL;
+
     while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
         if rem.is_zero() {
             break;
         }
-        let Ok(Ok((n, _))) = timeout(rem, socket.recv_from(&mut buf)).await else {
-            break;
+        let step_wait = if out.is_empty() && retransmits < STUN_MAX_RETRANSMITS {
+            next_retransmit
+                .saturating_duration_since(Instant::now())
+                .min(rem)
+        } else {
+            rem
         };
-        if let Some(mapped) = decode_stun_binding_response(&buf[..n], &tx_id) {
-            if !mapped.ip().is_unspecified() && !is_fake_tun_ip(mapped.ip()) {
-                if out.is_empty() {
-                    let drain = Instant::now() + STUN_MULTI_DRAIN;
-                    if drain < deadline {
-                        deadline = drain;
+        match timeout(step_wait, socket.recv_from(&mut buf)).await {
+            Ok(Ok((n, _))) => {
+                if let Some(mapped) = decode_stun_binding_response(&buf[..n], &tx_id) {
+                    if !mapped.ip().is_unspecified() && !is_fake_tun_ip(mapped.ip()) {
+                        if out.is_empty() {
+                            let drain = Instant::now() + STUN_MULTI_DRAIN;
+                            if drain < deadline {
+                                deadline = drain;
+                            }
+                        }
+                        if !out.contains(&mapped) {
+                            out.push(mapped);
+                            if out.len() >= sent {
+                                break;
+                            }
+                        }
                     }
                 }
-                if !out.contains(&mapped) {
-                    out.push(mapped);
-                    if out.len() >= sent {
-                        break;
+            }
+            Ok(Err(_)) => break,
+            Err(_) => {
+                if out.is_empty() && retransmits < STUN_MAX_RETRANSMITS {
+                    retransmits += 1;
+                    for &srv in servers {
+                        if !is_fake_tun_ip(srv.ip()) {
+                            let _ = socket.send_to(&req, srv).await;
+                        }
                     }
+                    next_retransmit = Instant::now() + STUN_RETRANSMIT_INTERVAL;
+                } else {
+                    break;
                 }
             }
         }
@@ -936,5 +1100,56 @@ mod tests {
         assert!(win.is_lan);
         assert!(!win.is_ipv6);
         assert_eq!(host_task.await.unwrap(), ctrl_addr);
+    }
+
+    #[test]
+    fn raw_dns_a_query_and_fake_ip_filtering() {
+        let tx = 0xABCD;
+        let query = encode_dns_a_query(tx, "stun.cloudflare.com").unwrap();
+        assert_eq!(&query[0..2], &tx.to_be_bytes());
+        assert_eq!(&query[4..6], &1u16.to_be_bytes());
+
+        // Construct a synthetic RFC 1035 response with 2 A answers: Fake-IP 198.18.0.5 + real 162.159.207.0
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&tx.to_be_bytes());
+        resp.extend_from_slice(&0x8180u16.to_be_bytes()); // response, no error
+        resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        resp.extend_from_slice(&2u16.to_be_bytes()); // ANCOUNT=2
+        resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+        resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+        // Question section copied from query[12..]
+        resp.extend_from_slice(&query[12..]);
+        // Answer 1: compressed pointer 0xC00C, A, IN, TTL=60, RDLEN=4, 198.18.0.5 (Fake-IP)
+        resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 18, 0, 5]);
+        // Answer 2: compressed pointer 0xC00C, A, IN, TTL=60, RDLEN=4, 162.159.207.0 (real)
+        resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 162, 159, 207, 0]);
+
+        let ips = decode_dns_a_response(&resp, tx);
+        assert_eq!(ips, vec![Ipv4Addr::new(162, 159, 207, 0)]);
+        assert!(decode_dns_a_response(&resp, tx.wrapping_add(1)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stun_probe_recovers_via_retransmit() {
+        let srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv.local_addr().unwrap();
+        let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let expected: SocketAddr = "203.0.113.88:55443".parse().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            // Drop the first request to simulate initial UDP packet loss.
+            let _ = srv.recv_from(&mut buf).await.unwrap();
+            // Answer the first retransmission.
+            let (n, from) = srv.recv_from(&mut buf).await.unwrap();
+            assert!(n >= 20);
+            let tx_id: [u8; 12] = buf[8..20].try_into().unwrap();
+            let resp = mock_stun_xor_response(tx_id, expected);
+            srv.send_to(&resp, from).await.unwrap();
+        });
+
+        let got = probe_socket_stun(&cli, &[srv_addr], STUN_PROBE_TIMEOUT).await;
+        assert_eq!(got, vec![expected]);
+        srv_task.await.unwrap();
     }
 }

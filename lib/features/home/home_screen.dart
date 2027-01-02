@@ -19,7 +19,8 @@ class HomeScreen extends ConsumerStatefulWidget {
   ConsumerState<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends ConsumerState<HomeScreen> {
+class _HomeScreenState extends ConsumerState<HomeScreen>
+    with WidgetsBindingObserver {
   final TextEditingController _targetController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
   bool _directIpOnly = false;
@@ -29,37 +30,51 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   Set<String> _onlineIds = const {};
   bool _presenceChecked = false;
   bool _refreshingOnline = false;
+  bool _isForeground = true;
+  bool _inRemoteSession = false;
   Timer? _onlineTimer;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _refreshOnlineStatus());
     _onlineTimer = Timer.periodic(
-      const Duration(seconds: 20),
+      const Duration(seconds: 90),
       (_) => _refreshOnlineStatus(),
     );
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final resumed = state == AppLifecycleState.resumed;
+    _isForeground = resumed;
+    if (resumed && !_inRemoteSession) {
+      unawaited(_refreshOnlineStatus());
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _onlineTimer?.cancel();
     _targetController.dispose();
     _passwordController.dispose();
     super.dispose();
   }
 
-  static bool _isNumericPeerId(String raw) {
-    final cleaned = raw.replaceAll(RegExp(r'\s+'), '');
-    return RegExp(r'^\d{6,12}$').hasMatch(cleaned);
-  }
+  static String _normalizePeerKey(String raw) =>
+      raw.replaceAll(RegExp(r'\s+'), '').trim();
 
   Future<void> _refreshOnlineStatus() async {
-    if (_refreshingOnline || !mounted) return;
+    if (_refreshingOnline || !mounted || !_isForeground || _inRemoteSession) {
+      return;
+    }
     final hosts = ref.read(hostListProvider);
     final ids = hosts
-        .where((h) => !h.directIpOnly && _isNumericPeerId(h.id))
-        .map((h) => h.id.replaceAll(RegExp(r'\s+'), ''))
+        .map((h) => _normalizePeerKey(h.id))
+        .where((id) => id.isNotEmpty)
+        .toSet()
         .toList();
     if (ids.isEmpty) return;
     _refreshingOnline = true;
@@ -349,20 +364,41 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         .recordConnection(cleaned, directIpOnly: directIpOnly);
 
     final settings = ref.read(viewerSettingsProvider);
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => RemoteSessionScreen(
-          target: cleaned,
-          password: effectivePassword,
-          directIpOnly: directIpOnly,
-          initialScene: settings.defaultScene,
+    _inRemoteSession = true;
+    try {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => RemoteSessionScreen(
+            target: cleaned,
+            password: effectivePassword,
+            directIpOnly: directIpOnly,
+            initialScene: settings.defaultScene,
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      _inRemoteSession = false;
+    }
+    if (mounted) {
+      unawaited(_refreshOnlineStatus());
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<List<HostEndpoint>>(hostListProvider, (prev, next) {
+      final prevIds = (prev ?? const <HostEndpoint>[])
+          .map((h) => _normalizePeerKey(h.id))
+          .where((id) => id.isNotEmpty)
+          .toSet();
+      final nextIds = next
+          .map((h) => _normalizePeerKey(h.id))
+          .where((id) => id.isNotEmpty)
+          .toSet();
+      if (prevIds.length != nextIds.length || !prevIds.containsAll(nextIds)) {
+        unawaited(_refreshOnlineStatus());
+      }
+    });
     final hosts = ref.watch(hostListProvider);
     final settings = ref.watch(viewerSettingsProvider);
     final savedIds = ref.watch(savedPasswordIdsProvider);
@@ -744,10 +780,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 hasSavedPassword: savedIds.contains(
                   SecurePasswordStore.normalizePeerId(host.id),
                 ),
-                isOnline: (!host.directIpOnly &&
-                        _isNumericPeerId(host.id) &&
-                        _presenceChecked)
-                    ? _onlineIds.contains(host.id.replaceAll(RegExp(r'\s+'), ''))
+                isOnline: _presenceChecked
+                    ? _onlineIds.contains(_normalizePeerKey(host.id))
                     : null,
                 onConnect: () => _connectHost(host),
                 onToggleFavorite: () =>
@@ -759,6 +793,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     .read(savedPasswordIdsProvider.notifier)
                     .delete(host.id),
                 onRemove: () {
+                  MobileCoreBridge.instance.resetPinnedHostKey(host.id);
                   ref.read(savedPasswordIdsProvider.notifier).delete(host.id);
                   ref.read(hostListProvider.notifier).removeHost(host.id);
                 },

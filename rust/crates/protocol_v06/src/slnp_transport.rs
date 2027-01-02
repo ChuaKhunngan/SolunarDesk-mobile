@@ -282,15 +282,61 @@ pub(crate) mod dtls_carrier {
     }
 }
 
-async fn send_slnp_datagram(
-    sock: &UdpSocket,
-    carrier_tx: &mut dtls_carrier::DtlsCarrierTx,
-    scratch: &mut Vec<Vec<u8>>,
-    wire: &[u8],
-) {
-    carrier_tx.wrap_into(wire, scratch);
-    for pkt in scratch.iter() {
-        let _ = sock.send(pkt).await;
+/// Wrapper around the SLNP UDP socket that keeps WAN sockets unconnected during
+/// `PKT_HELLO`/`PKT_HELLO_ACK` so peer-reflexive multi-egress NAT replies are
+/// accepted and migrated before calling `connect(active_peer)`.
+struct SlnpUdpLink {
+    sock: Arc<UdpSocket>,
+    active_peer: SocketAddr,
+    connected: bool,
+    carrier_tx: dtls_carrier::DtlsCarrierTx,
+    scratch: Vec<Vec<u8>>,
+}
+
+impl SlnpUdpLink {
+    fn new(sock: Arc<UdpSocket>, peer: SocketAddr, wan_mode: bool) -> Self {
+        Self {
+            sock,
+            active_peer: peer,
+            connected: !wan_mode,
+            carrier_tx: dtls_carrier::DtlsCarrierTx::new(wan_mode),
+            scratch: Vec::with_capacity(4),
+        }
+    }
+
+    async fn send(&mut self, wire: &[u8]) {
+        self.carrier_tx.wrap_into(wire, &mut self.scratch);
+        for pkt in self.scratch.iter() {
+            if self.connected {
+                let _ = self.sock.send(pkt).await;
+            } else {
+                let _ = self.sock.send_to(pkt, self.active_peer).await;
+            }
+        }
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<(usize, Option<SocketAddr>)> {
+        if self.connected {
+            let n = self.sock.recv(buf).await?;
+            Ok((n, None))
+        } else {
+            let (n, from) = self.sock.recv_from(buf).await?;
+            Ok((n, Some(crate::stun_punch::normalize_socket_addr(from))))
+        }
+    }
+
+    fn migrate_peer(&mut self, new_peer: SocketAddr) {
+        if !self.connected && new_peer != self.active_peer {
+            self.active_peer = new_peer;
+        }
+    }
+
+    async fn lock_connected(&mut self) {
+        if !self.connected {
+            if self.sock.connect(self.active_peer).await.is_ok() {
+                self.connected = true;
+            }
+        }
     }
 }
 
@@ -1385,7 +1431,10 @@ pub async fn connect_slnp_over_udp(
     handshake_timeout: Duration,
 ) -> io::Result<(ProtocolStream, SlnpSessionGuard, SlnpInputHandle)> {
     let local_addr = socket.local_addr()?;
-    socket.connect(peer).await?;
+    let wan_mode = dtls_carrier::is_wan_peer(peer);
+    if !wan_mode {
+        socket.connect(peer).await?;
+    }
 
     let (client_end, bridge_end) = tokio::io::duplex(256 * 1024);
     let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge_end);
@@ -1436,12 +1485,11 @@ pub async fn connect_slnp_over_udp(
         let mut pending_input_open: Option<oneshot::Sender<Result<(), ()>>> = None;
         let mut last_lane_open_at = epoch;
         let mut srtt_us: u32 = 30_000;
-        let mut carrier_tx = dtls_carrier::DtlsCarrierTx::new(dtls_carrier::is_wan_peer(peer));
+        let mut link = SlnpUdpLink::new(sock_engine, peer, wan_mode);
         let mut carrier_rx = dtls_carrier::DtlsCarrierRx::new();
-        let mut carrier_scratch: Vec<Vec<u8>> = Vec::with_capacity(4);
 
         let hello_wire = build_hello_wire(&pqc_client, now_us(epoch));
-        send_slnp_datagram(&sock_engine, &mut carrier_tx, &mut carrier_scratch, &hello_wire).await;
+        link.send(&hello_wire).await;
         let mut last_hello_at = Instant::now();
         let mut last_ping_at = epoch;
 
@@ -1476,13 +1524,7 @@ pub async fn connect_slnp_over_udp(
                             frag_cnt: 0,
                             ts_us: now_us(epoch),
                         };
-                        send_slnp_datagram(
-                            &sock_engine,
-                            &mut carrier_tx,
-                            &mut carrier_scratch,
-                            &open_hdr.encode_with_payload(&[]),
-                        )
-                        .await;
+                        link.send(&open_hdr.encode_with_payload(&[])).await;
                         if peer_input_open {
                             let _ = reply.send(Ok(()));
                         } else {
@@ -1506,13 +1548,7 @@ pub async fn connect_slnp_over_udp(
                             input_tx.next_seq = input_tx.next_seq.wrapping_add(1);
                             hdr.ts_us = now_us(epoch);
                             let wire = hdr.encode_with_payload(&pay);
-                            send_slnp_datagram(
-                                &sock_engine,
-                                &mut carrier_tx,
-                                &mut carrier_scratch,
-                                &wire,
-                            )
-                            .await;
+                            link.send(&wire).await;
                             input_tx.inflight.insert(
                                 hdr.seq,
                                 InflightPkt {
@@ -1542,13 +1578,7 @@ pub async fn connect_slnp_over_udp(
                         primary_tx.next_seq = primary_tx.next_seq.wrapping_add(1);
                         hdr.ts_us = now_us(epoch);
                         let wire = hdr.encode_with_payload(&pay);
-                        send_slnp_datagram(
-                            &sock_engine,
-                            &mut carrier_tx,
-                            &mut carrier_scratch,
-                            &wire,
-                        )
-                        .await;
+                        link.send(&wire).await;
                         primary_tx.inflight.insert(
                             hdr.seq,
                             InflightPkt {
@@ -1561,9 +1591,9 @@ pub async fn connect_slnp_over_udp(
                     }
                 },
 
-                recv_res = sock_engine.recv(&mut udp_buf) => {
-                    let n = match recv_res {
-                        Ok(n) if n > 0 => n,
+                recv_res = link.recv(&mut udp_buf) => {
+                    let (n, maybe_from) = match recv_res {
+                        Ok((n, from)) if n > 0 => (n, from),
                         Ok(_) => continue,
                         Err(_) => break,
                     };
@@ -1573,6 +1603,11 @@ pub async fn connect_slnp_over_udp(
                     let Some((hdr, payload)) = SlnpHeader::decode(raw) else {
                         continue;
                     };
+                    if let Some(from) = maybe_from {
+                        if !handshake_done {
+                            link.migrate_peer(from);
+                        }
+                    }
                     let now = Instant::now();
 
                     match hdr.pkt_type {
@@ -1604,6 +1639,7 @@ pub async fn connect_slnp_over_udp(
                                 }
                                 if ok {
                                     handshake_done = true;
+                                    link.lock_connected().await;
                                     if let Some(reply) = hs_reply.take() {
                                         let _ = reply.send(Ok(()));
                                     }
@@ -1627,13 +1663,7 @@ pub async fn connect_slnp_over_udp(
                                 frag_cnt: 0,
                                 ts_us: hdr.ts_us,
                             };
-                            send_slnp_datagram(
-                                &sock_engine,
-                                &mut carrier_tx,
-                                &mut carrier_scratch,
-                                &ack.encode_with_payload(&[]),
-                            )
-                            .await;
+                            link.send(&ack.encode_with_payload(&[])).await;
                         }
                         PKT_LANE_OPEN_ACK => {
                             if hdr.lane_id == LANE_INPUT {
@@ -1654,13 +1684,7 @@ pub async fn connect_slnp_over_udp(
                                 frag_cnt: 0,
                                 ts_us: hdr.ts_us,
                             };
-                            send_slnp_datagram(
-                                &sock_engine,
-                                &mut carrier_tx,
-                                &mut carrier_scratch,
-                                &pong.encode_with_payload(&[]),
-                            )
-                            .await;
+                            link.send(&pong.encode_with_payload(&[])).await;
                         }
                         PKT_PONG => {
                             let rtt_us = now_us(epoch).wrapping_sub(hdr.ts_us);
@@ -1680,13 +1704,7 @@ pub async fn connect_slnp_over_udp(
                                     frag_cnt: 0,
                                     ts_us: hdr.ts_us,
                                 };
-                                send_slnp_datagram(
-                                    &sock_engine,
-                                    &mut carrier_tx,
-                                    &mut carrier_scratch,
-                                    &resp.encode_with_payload(&payload[..PATH_CHALLENGE_MIN_LEN]),
-                                )
-                                .await;
+                                link.send(&resp.encode_with_payload(&payload[..PATH_CHALLENGE_MIN_LEN])).await;
                             }
                         }
                         PKT_NACK => {
@@ -1700,13 +1718,7 @@ pub async fn connect_slnp_over_udp(
                                 let seq = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                                 if let Some(pkt) = tx_lane.inflight.get_mut(&seq) {
                                     if now.duration_since(pkt.sent_at) >= cooldown {
-                                        send_slnp_datagram(
-                                            &sock_engine,
-                                            &mut carrier_tx,
-                                            &mut carrier_scratch,
-                                            &pkt.wire,
-                                        )
-                                        .await;
+                                        link.send(&pkt.wire).await;
                                         pkt.sent_at = now;
                                         pkt.retrans_count = pkt.retrans_count.saturating_add(1);
                                         pkt.sack_skip_count = 0;
@@ -1775,13 +1787,7 @@ pub async fn connect_slnp_over_udp(
                                 } else {
                                     ack_hdr.encode_with_payload(&sack.encode_legacy())
                                 };
-                                send_slnp_datagram(
-                                    &sock_engine,
-                                    &mut carrier_tx,
-                                    &mut carrier_scratch,
-                                    &ack_wire,
-                                )
-                                .await;
+                                link.send(&ack_wire).await;
                                 rx_lane.unacked_pkts = 0;
                                 rx_lane.last_ack_at = now;
                             }
@@ -1836,13 +1842,7 @@ pub async fn connect_slnp_over_udp(
                                         } else {
                                             ack_hdr.encode_with_payload(&sack.encode_legacy())
                                         };
-                                        send_slnp_datagram(
-                                            &sock_engine,
-                                            &mut carrier_tx,
-                                            &mut carrier_scratch,
-                                            &ack_wire,
-                                        )
-                                        .await;
+                                        link.send(&ack_wire).await;
                                         primary_rx.unacked_pkts = 0;
                                         primary_rx.last_ack_at = now;
                                         for (msg_id, flags, msg) in delivered {
@@ -1875,13 +1875,7 @@ pub async fn connect_slnp_over_udp(
                     if !handshake_done {
                         if now.duration_since(last_hello_at) >= Duration::from_millis(50) {
                             let hello_wire = build_hello_wire(&pqc_client, now_us(epoch));
-                            send_slnp_datagram(
-                                &sock_engine,
-                                &mut carrier_tx,
-                                &mut carrier_scratch,
-                                &hello_wire,
-                            )
-                            .await;
+                            link.send(&hello_wire).await;
                             last_hello_at = now;
                         }
                         continue;
@@ -1900,13 +1894,7 @@ pub async fn connect_slnp_over_udp(
                             frag_cnt: 0,
                             ts_us: now_us(epoch),
                         };
-                        send_slnp_datagram(
-                            &sock_engine,
-                            &mut carrier_tx,
-                            &mut carrier_scratch,
-                            &open_hdr.encode_with_payload(&[]),
-                        )
-                        .await;
+                        link.send(&open_hdr.encode_with_payload(&[])).await;
                         last_lane_open_at = now;
                     }
 
@@ -1922,13 +1910,7 @@ pub async fn connect_slnp_over_udp(
                             frag_cnt: 0,
                             ts_us: now_us(epoch),
                         };
-                        send_slnp_datagram(
-                            &sock_engine,
-                            &mut carrier_tx,
-                            &mut carrier_scratch,
-                            &ping.encode_with_payload(&[]),
-                        )
-                        .await;
+                        link.send(&ping.encode_with_payload(&[])).await;
                         last_ping_at = now;
                     }
 
@@ -1950,13 +1932,7 @@ pub async fn connect_slnp_over_udp(
                             frag_cnt: 0,
                             ts_us: now_us(epoch),
                         };
-                        send_slnp_datagram(
-                            &sock_engine,
-                            &mut carrier_tx,
-                            &mut carrier_scratch,
-                            &nack_hdr.encode_with_payload(&pay),
-                        )
-                        .await;
+                        link.send(&nack_hdr.encode_with_payload(&pay)).await;
                     }
 
                     // Flush delayed ACKs (4ms on primary, 2ms on input).
@@ -1982,13 +1958,7 @@ pub async fn connect_slnp_over_udp(
                             } else {
                                 ack_hdr.encode_with_payload(&sack.encode_legacy())
                             };
-                            send_slnp_datagram(
-                                &sock_engine,
-                                &mut carrier_tx,
-                                &mut carrier_scratch,
-                                &wire,
-                            )
-                            .await;
+                            link.send(&wire).await;
                             rx_lane.unacked_pkts = 0;
                             rx_lane.last_ack_at = now;
                         }
@@ -2008,13 +1978,7 @@ pub async fn connect_slnp_over_udp(
                             let backoff = (rto * (1u32 << pkt.retrans_count.min(2)))
                                 .min(Duration::from_millis(600));
                             if (pkt.sack_skip_count >= skip_thresh && age >= fast_age) || age >= backoff {
-                                send_slnp_datagram(
-                                    &sock_engine,
-                                    &mut carrier_tx,
-                                    &mut carrier_scratch,
-                                    &pkt.wire,
-                                )
-                                .await;
+                                link.send(&pkt.wire).await;
                                 pkt.sent_at = now;
                                 pkt.retrans_count = pkt.retrans_count.saturating_add(1);
                                 pkt.sack_skip_count = 0;
@@ -2278,5 +2242,74 @@ mod tests {
 
         // Raw SLNP zero-copy passthrough (LAN / legacy 1.0.0 peer)
         assert_eq!(rx.unwrap(&data_wire).unwrap(), data_wire.as_slice());
+    }
+
+    #[tokio::test]
+    async fn slnp_udp_link_migrates_unconnected_peer_and_locks() {
+        let cli_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let cli_addr = cli_sock.local_addr().unwrap();
+        let initial_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let migrated_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let migrated_addr = migrated_peer.local_addr().unwrap();
+
+        // Force wan_mode = true so SlnpUdpLink starts unconnected (send_to / recv_from).
+        let mut link = SlnpUdpLink::new(cli_sock, initial_peer.local_addr().unwrap(), true);
+        assert!(!link.connected);
+
+        let hello = SlnpHeader {
+            pkt_type: PKT_HELLO,
+            lane_id: LANE_PRIMARY,
+            flags: 0,
+            seq: 0,
+            msg_id: 0,
+            frag_idx: 0,
+            frag_cnt: 0,
+            ts_us: 1,
+        }
+        .encode_with_payload(&[]);
+        link.send(&hello).await;
+
+        let mut buf = [0u8; 2048];
+        let (n, _) = initial_peer.recv_from(&mut buf).await.unwrap();
+        assert!(n > 0);
+
+        // Simulate a peer-reflexive reply arriving from a different NAT egress port.
+        let ack = SlnpHeader {
+            pkt_type: PKT_HELLO_ACK,
+            lane_id: LANE_PRIMARY,
+            flags: 0,
+            seq: 0,
+            msg_id: 0,
+            frag_idx: 0,
+            frag_cnt: 0,
+            ts_us: 1,
+        }
+        .encode_with_payload(&[]);
+        migrated_peer.send_to(&ack, cli_addr).await.unwrap();
+
+        let (rn, maybe_from) = link.recv(&mut buf).await.unwrap();
+        assert!(rn > 0);
+        let from = maybe_from.expect("unconnected link returns sender addr");
+        assert_eq!(from, migrated_addr);
+        link.migrate_peer(from);
+        link.lock_connected().await;
+        assert!(link.connected);
+        assert_eq!(link.active_peer, migrated_addr);
+
+        // Subsequent sends go to the migrated peer via connected socket.
+        let ping = SlnpHeader {
+            pkt_type: PKT_PING,
+            lane_id: LANE_PRIMARY,
+            flags: 0,
+            seq: 0,
+            msg_id: 0,
+            frag_idx: 0,
+            frag_cnt: 0,
+            ts_us: 2,
+        }
+        .encode_with_payload(&[]);
+        link.send(&ping).await;
+        let (pn, _) = migrated_peer.recv_from(&mut buf).await.unwrap();
+        assert!(pn > 0);
     }
 }

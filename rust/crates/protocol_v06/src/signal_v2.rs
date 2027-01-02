@@ -8,9 +8,10 @@
 //! Establishes zero-relay direct TCP sessions (IPv4 + IPv6 concurrent race) first,
 //! falling back to `BYOR Relay v2` (`0x11` pairing) when the host supplies a `RelayTicket`.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use crypto_box::aead::Aead;
@@ -19,6 +20,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::RngCore;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{lookup_host, TcpStream};
 use tokio::task::JoinSet;
@@ -27,7 +29,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
 use crate::framing::ProtocolTcpStream;
-use crate::kernel::TransportKind;
+use crate::kernel::{TransportKind, DEFAULT_DIRECT_PORT, DEFAULT_RENDEZVOUS_PORT};
 use crate::signal::{EstablishedTransport, SignalError};
 use crate::slnp_transport::{Direction, PqcClientState, PQC_SERVER_HELLO_LEN, SUITE_X25519_MLKEM768};
 
@@ -46,6 +48,7 @@ const MAX_ENVELOPE_BYTES: usize = 24 * 1024;
 const MAX_RELAY_ENDPOINT_BYTES: usize = 256;
 const MAX_RELAY_TOKEN_BYTES: usize = 512;
 const MAX_QUERY_IDS: usize = 64;
+const MAX_RELAY_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 const FRAME_REGISTER: u8 = 0x01;
 const FRAME_ENVELOPE: u8 = 0x02;
@@ -57,11 +60,13 @@ const FRAME_ONLINE_RESULT: u8 = 0x07;
 const FRAME_AUTH_CHALLENGE: u8 = 0x08;
 const FRAME_REGISTER_OK: u8 = 0x09;
 const FRAME_REGISTER_ERR: u8 = 0x0a;
+const FRAME_REGISTER_AUTH: u8 = 0x0b;
 
 const RELAY_CLIENT_PAIR: u8 = 0x11;
 const RELAY_OK: u8 = 0x00;
 
 const REG_SIG_DOMAIN: &[u8] = b"SOLUNAR_SIG_V2_REG:";
+const REG_ACCESS_DOMAIN: &[u8] = b"SOLUNAR_SIG_V2_ACCESS:";
 const REPLY_SIG_DOMAIN: &[u8] = b"SOLUNAR_SIG_V2_REPLY:";
 const REPLY_SIG_DOMAIN_AGILE: &[u8] = b"SOLUNAR_SIG_V2_REPLY_AGILE:";
 const REPLY_KEM_MAGIC: [u8; 4] = *b"SRPY";
@@ -76,6 +81,91 @@ const DIRECT_TCP_HEADSTART_DELAY: Duration = Duration::from_millis(250);
 const WAN_DIRECT_WITH_RELAY_BUDGET: Duration = Duration::from_secs(4);
 const SIGNAL_REQ_TTL_MS: u32 = 15_000;
 const V2_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
+const WSS_RETRY_BACKOFF: Duration = Duration::from_millis(300);
+const FAST_DIRECT_RETRY_THRESHOLD: Duration = Duration::from_secs(7);
+
+const STALLED_DIRECT_IP_TTL: Duration = Duration::from_secs(600);
+const VERIFIED_DIRECT_IP_TTL: Duration = Duration::from_secs(1800);
+const ONLINE_QUERY_CACHE_TTL: Duration = Duration::from_secs(20);
+const ONLINE_QUERY_OFFLINE_CACHE_TTL: Duration = Duration::from_secs(5);
+const DIRECT_ONLINE_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
+
+// ---------------------------------------------------------------------------
+// TOFU Host Ed25519 Identity Key Pinning & Direct IP / Presence Caches
+// ---------------------------------------------------------------------------
+
+static HOST_PK_PINS: OnceLock<Mutex<HashMap<String, [u8; 32]>>> = OnceLock::new();
+static STALLED_DIRECT_IPS: OnceLock<Mutex<HashMap<String, Vec<(IpAddr, Instant)>>>> =
+    OnceLock::new();
+static VERIFIED_DIRECT_IPS: OnceLock<Mutex<HashMap<String, (IpAddr, Instant)>>> = OnceLock::new();
+static ONLINE_QUERY_CACHE: OnceLock<Mutex<HashMap<String, (Vec<String>, Instant, Duration)>>> =
+    OnceLock::new();
+
+fn normalize_peer_key(peer_id: &str) -> String {
+    peer_id
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+}
+
+#[inline]
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+pub(crate) fn verify_or_pin_host_pk(peer_id: &str, pk: &[u8; 32]) -> Result<(), SignalError> {
+    let key = normalize_peer_key(peer_id);
+    if key.is_empty() {
+        return Ok(());
+    }
+    let map = HOST_PK_PINS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pinned) = guard.get(&key) {
+        if !ct_eq_32(pinned, pk) {
+            return Err(SignalError::PeerRejected(
+                "Host Ed25519 identity key mismatch (TOFU pinning rejected potential MITM)"
+                    .to_string(),
+            ));
+        }
+    } else {
+        guard.insert(key, *pk);
+    }
+    Ok(())
+}
+
+/// Clears any TOFU-pinned Ed25519 identity key for `peer_id` (e.g. when a host is removed or reinstalled).
+pub fn clear_pinned_host_key(peer_id: &str) {
+    let key = normalize_peer_key(peer_id);
+    if key.is_empty() {
+        return;
+    }
+    if let Some(map) = HOST_PK_PINS.get() {
+        if let Ok(mut guard) = map.lock() {
+            guard.remove(&key);
+        }
+    }
+}
+
+pub(crate) fn compute_register_access_mac(
+    secret: &str,
+    id: &str,
+    nonce: &[u8; 32],
+    pk: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(REG_ACCESS_DOMAIN);
+    h.update((secret.len() as u32).to_le_bytes());
+    h.update(secret.as_bytes());
+    h.update((id.len() as u16).to_le_bytes());
+    h.update(id.as_bytes());
+    h.update(nonce);
+    h.update(pk);
+    h.finalize().into()
+}
 
 /// Returns true for Clash/Mihomo/Surge TUN Fake-IP space (`198.18.0.0/15`).
 pub fn is_fake_tun_ip(ip: IpAddr) -> bool {
@@ -452,6 +542,7 @@ pub(crate) fn open_pqc_host_reply(
     );
     vk.verify(&transcript, &sig)
         .map_err(|_| SignalError::PeerRejected("host Signal v2 PQC signature invalid".to_string()))?;
+    verify_or_pin_host_pk(expected_host_id, &host_sign_pk)?;
 
     let km = pqc_client
         .finish(server_hello)
@@ -508,6 +599,7 @@ pub fn open_x25519_host_reply(
     );
     vk.verify(&transcript, &sig)
         .map_err(|_| SignalError::PeerRejected("host Signal v2 signature invalid".to_string()))?;
+    verify_or_pin_host_pk(expected_host_id, &host_sign_pk)?;
 
     if reply.ciphertext.len() <= 24 {
         return Err(SignalError::PeerRejected(
@@ -654,73 +746,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MiniWs<S> {
     }
 
     async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), SignalError> {
-        let mut mask = [0u8; 4];
-        rand::rngs::OsRng.fill_bytes(&mut mask);
-
-        let mut frame = Vec::with_capacity(14 + payload.len());
-        frame.push(0x80 | (opcode & 0x0F));
-        let len = payload.len();
-        if len < 126 {
-            frame.push(0x80 | (len as u8));
-        } else if len <= 65535 {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&(len as u16).to_be_bytes());
-        } else {
-            frame.push(0x80 | 127);
-            frame.extend_from_slice(&(len as u64).to_be_bytes());
-        }
-        frame.extend_from_slice(&mask);
-        for (i, &b) in payload.iter().enumerate() {
-            frame.push(b ^ mask[i & 3]);
-        }
-        self.io.write_all(&frame).await?;
-        self.io.flush().await?;
-        Ok(())
+        write_ws_client_frame(&mut self.io, opcode, payload).await
     }
 
     async fn recv_message(&mut self) -> Result<Vec<u8>, SignalError> {
+        self.recv_message_with_cap(MAX_ENVELOPE_BYTES + 1024).await
+    }
+
+    async fn recv_message_with_cap(&mut self, max_len: usize) -> Result<Vec<u8>, SignalError> {
         self.read_buf.clear();
         loop {
-            let mut hdr = [0u8; 2];
-            self.io.read_exact(&mut hdr).await?;
-            let fin = (hdr[0] & 0x80) != 0;
-            let opcode = hdr[0] & 0x0F;
-            let masked = (hdr[1] & 0x80) != 0;
-            let len_code = hdr[1] & 0x7F;
-            let payload_len: usize = match len_code {
-                0..=125 => len_code as usize,
-                126 => {
-                    let mut ext = [0u8; 2];
-                    self.io.read_exact(&mut ext).await?;
-                    u16::from_be_bytes(ext) as usize
-                }
-                _ => {
-                    let mut ext = [0u8; 8];
-                    self.io.read_exact(&mut ext).await?;
-                    u64::from_be_bytes(ext) as usize
-                }
-            };
-            if payload_len > MAX_ENVELOPE_BYTES + 1024 {
-                return Err(SignalError::PeerRejected(
-                    "WSS frame exceeds size cap".to_string(),
-                ));
-            }
-            let mask = if masked {
-                let mut m = [0u8; 4];
-                self.io.read_exact(&mut m).await?;
-                Some(m)
-            } else {
-                None
-            };
-            let mut data = vec![0u8; payload_len];
-            if payload_len > 0 {
-                self.io.read_exact(&mut data).await?;
-            }
-            if let Some(m) = mask {
-                for (i, b) in data.iter_mut().enumerate() {
-                    *b ^= m[i & 3];
-                }
-            }
+            let (fin, opcode, data) = read_ws_frame(&mut self.io, max_len).await?;
             match opcode {
                 0x9 => {
                     let _ = self.send_frame(0xA, &data).await;
@@ -734,6 +770,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MiniWs<S> {
                     )));
                 }
                 0x0 | 0x1 | 0x2 => {
+                    if self.read_buf.len().saturating_add(data.len()) > max_len {
+                        return Err(SignalError::PeerRejected(
+                            "WSS fragmented message exceeds cap".to_string(),
+                        ));
+                    }
                     self.read_buf.extend_from_slice(&data);
                     if fin {
                         return Ok(std::mem::take(&mut self.read_buf));
@@ -743,6 +784,162 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MiniWs<S> {
             }
         }
     }
+}
+
+async fn write_ws_client_frame<W: AsyncWrite + Unpin>(
+    io: &mut W,
+    opcode: u8,
+    payload: &[u8],
+) -> Result<(), SignalError> {
+    let mut mask = [0u8; 4];
+    rand::rngs::OsRng.fill_bytes(&mut mask);
+
+    let mut frame = Vec::with_capacity(14 + payload.len());
+    frame.push(0x80 | (opcode & 0x0F));
+    let len = payload.len();
+    if len < 126 {
+        frame.push(0x80 | (len as u8));
+    } else if len <= 65535 {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    for (i, &b) in payload.iter().enumerate() {
+        frame.push(b ^ mask[i & 3]);
+    }
+    io.write_all(&frame).await?;
+    io.flush().await?;
+    Ok(())
+}
+
+async fn read_ws_frame<R: AsyncRead + Unpin>(
+    io: &mut R,
+    max_len: usize,
+) -> Result<(bool, u8, Vec<u8>), SignalError> {
+    let mut hdr = [0u8; 2];
+    io.read_exact(&mut hdr).await?;
+    let fin = (hdr[0] & 0x80) != 0;
+    let opcode = hdr[0] & 0x0F;
+    let masked = (hdr[1] & 0x80) != 0;
+    let len_code = hdr[1] & 0x7F;
+    let payload_len: usize = match len_code {
+        0..=125 => len_code as usize,
+        126 => {
+            let mut ext = [0u8; 2];
+            io.read_exact(&mut ext).await?;
+            u16::from_be_bytes(ext) as usize
+        }
+        _ => {
+            let mut ext = [0u8; 8];
+            io.read_exact(&mut ext).await?;
+            u64::from_be_bytes(ext) as usize
+        }
+    };
+    if payload_len > max_len {
+        return Err(SignalError::PeerRejected(
+            "WSS frame exceeds size cap".to_string(),
+        ));
+    }
+    let mask = if masked {
+        let mut m = [0u8; 4];
+        io.read_exact(&mut m).await?;
+        Some(m)
+    } else {
+        None
+    };
+    let mut data = vec![0u8; payload_len];
+    if payload_len > 0 {
+        io.read_exact(&mut data).await?;
+    }
+    if let Some(m) = mask {
+        for (i, b) in data.iter_mut().enumerate() {
+            *b ^= m[i & 3];
+        }
+    }
+    Ok((fin, opcode, data))
+}
+
+fn bridge_ws_to_duplex<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    ws: MiniWs<S>,
+) -> ProtocolTcpStream {
+    let (client_end, bridge_end) = tokio::io::duplex(256 * 1024);
+    let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge_end);
+    let (mut ws_rd, mut ws_wr) = tokio::io::split(ws.io);
+
+    let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+
+    // Pump local client writes -> masked WS binary frames (plus pongs).
+    let tx_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            tokio::select! {
+                biased;
+                Some(pong_payload) = pong_rx.recv() => {
+                    if write_ws_client_frame(&mut ws_wr, 0xA, &pong_payload).await.is_err() {
+                        break;
+                    }
+                }
+                res = bridge_rd.read(&mut buf) => {
+                    match res {
+                        Ok(0) | Err(_) => {
+                            let _ = write_ws_client_frame(&mut ws_wr, 0x8, &[]).await;
+                            break;
+                        }
+                        Ok(n) => {
+                            if write_ws_client_frame(&mut ws_wr, 0x2, &buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // Pump incoming WS binary frames -> local client reader.
+    tokio::spawn(async move {
+        let mut frag_buf = Vec::new();
+        loop {
+            match read_ws_frame(&mut ws_rd, MAX_RELAY_WS_FRAME_BYTES).await {
+                Ok((fin, opcode, data)) => match opcode {
+                    0x9 => {
+                        let _ = pong_tx.try_send(data);
+                    }
+                    0xA => continue,
+                    0x8 => break,
+                    0x0 | 0x1 | 0x2 => {
+                        if fin && frag_buf.is_empty() {
+                            if !data.is_empty() && bridge_wr.write_all(&data).await.is_err() {
+                                break;
+                            }
+                        } else {
+                            if frag_buf.len().saturating_add(data.len()) > MAX_RELAY_WS_FRAME_BYTES {
+                                break;
+                            }
+                            frag_buf.extend_from_slice(&data);
+                            if fin {
+                                if !frag_buf.is_empty()
+                                    && bridge_wr.write_all(&frag_buf).await.is_err()
+                                {
+                                    break;
+                                }
+                                frag_buf.clear();
+                            }
+                        }
+                    }
+                    _ => continue,
+                },
+                Err(_) => break,
+            }
+        }
+        let _ = bridge_wr.shutdown().await;
+        tx_task.abort();
+    });
+
+    ProtocolTcpStream::from_duplex(client_end, SocketAddr::from(([127, 0, 0, 1], 0)))
 }
 
 enum V2Conn {
@@ -822,6 +1019,16 @@ impl V2Conn {
         Ok(Self::Tcp(tcp))
     }
 
+    async fn connect_with_retry(endpoint: &str) -> Result<Self, SignalError> {
+        match Self::connect(endpoint).await {
+            Ok(c) => Ok(c),
+            Err(_) => {
+                tokio::time::sleep(WSS_RETRY_BACKOFF).await;
+                Self::connect(endpoint).await
+            }
+        }
+    }
+
     async fn send_binary(&mut self, frame: &[u8]) -> Result<(), SignalError> {
         match self {
             Self::Tcp(s) => {
@@ -833,7 +1040,17 @@ impl V2Conn {
         }
     }
 
-    async fn write_register(&mut self, id: &str) -> Result<(), SignalError> {
+    async fn recv_raw_ws_binary(&mut self) -> Result<Vec<u8>, SignalError> {
+        match self {
+            Self::Ws(ws) => ws.recv_message().await,
+            Self::Wss(ws) => ws.recv_message().await,
+            Self::Tcp(_) => Err(SignalError::PeerRejected(
+                "expected WebSocket transport".to_string(),
+            )),
+        }
+    }
+
+    async fn write_register(&mut self, id: &str, access_secret: &str) -> Result<(), SignalError> {
         // 1) Request fresh 32-byte auth challenge nonce.
         self.send_binary(&[FRAME_AUTH_CHALLENGE]).await?;
 
@@ -901,13 +1118,26 @@ impl V2Conn {
         let sig_payload = build_register_sig_payload(id, &nonce, &pk);
         let sig = sk.sign(&sig_payload);
 
-        // 4) Send authenticated FRAME_REGISTER: [0x01][u16 BE id_len][id][32B pk][64B sig].
-        let mut frame = Vec::with_capacity(3 + id.len() + 32 + 64);
-        frame.push(FRAME_REGISTER);
+        // 4) Send authenticated registration:
+        //    - FRAME_REGISTER_AUTH (0x0b) + 32B access_mac when access_secret is configured
+        //    - FRAME_REGISTER (0x01) otherwise
+        let trimmed_secret = access_secret.trim();
+        let mut frame = Vec::with_capacity(
+            3 + id.len() + 32 + 64 + if trimmed_secret.is_empty() { 0 } else { 32 },
+        );
+        if trimmed_secret.is_empty() {
+            frame.push(FRAME_REGISTER);
+        } else {
+            frame.push(FRAME_REGISTER_AUTH);
+        }
         frame.extend_from_slice(&(id.len() as u16).to_be_bytes());
         frame.extend_from_slice(id.as_bytes());
         frame.extend_from_slice(&pk);
         frame.extend_from_slice(&sig.to_bytes());
+        if !trimmed_secret.is_empty() {
+            let mac = compute_register_access_mac(trimmed_secret, id, &nonce, &pk);
+            frame.extend_from_slice(&mac);
+        }
         self.send_binary(&frame).await?;
 
         // 5) Wait for server confirmation (FRAME_REGISTER_OK / FRAME_REGISTER_ERR).
@@ -1338,15 +1568,192 @@ async fn try_udp_slnp_direct(
     })
 }
 
+fn split_direct_and_relay_errors(endpoints: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut direct = Vec::new();
+    let mut relay_errors = Vec::new();
+    for ep in endpoints {
+        let trimmed = ep.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(reason) = trimmed.strip_prefix("relay_err:") {
+            let r = reason.trim();
+            if !r.is_empty() && !relay_errors.iter().any(|x| x == r) {
+                relay_errors.push(r.to_string());
+            }
+        } else {
+            direct.push(trimmed.to_string());
+        }
+    }
+    (direct, relay_errors)
+}
+
+fn parse_endpoint_wan_ip(ep: &str) -> Option<IpAddr> {
+    let raw = ep
+        .strip_prefix("udp://")
+        .or_else(|| ep.strip_prefix("tcp://"))
+        .unwrap_or(ep)
+        .trim();
+    let sa = raw.parse::<SocketAddr>().ok()?;
+    let ip = crate::stun_punch::normalize_ip(sa.ip());
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || crate::stun_punch::is_lan_ip(ip)
+        || is_fake_tun_ip(ip)
+    {
+        return None;
+    }
+    Some(ip)
+}
+
+fn record_verified_direct_ip(peer_id: &str, ip: IpAddr) {
+    let ip = crate::stun_punch::normalize_ip(ip);
+    if ip.is_unspecified() || ip.is_loopback() || crate::stun_punch::is_lan_ip(ip) {
+        return;
+    }
+    let key = normalize_peer_key(peer_id);
+    if key.is_empty() {
+        return;
+    }
+    let verified = VERIFIED_DIRECT_IPS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = verified.lock() {
+        guard.insert(key.clone(), (ip, Instant::now()));
+    }
+    if let Some(stalled) = STALLED_DIRECT_IPS.get() {
+        if let Ok(mut guard) = stalled.lock() {
+            if let Some(list) = guard.get_mut(&key) {
+                list.retain(|(s_ip, _)| *s_ip != ip);
+            }
+        }
+    }
+}
+
+fn record_stalled_direct_ips(peer_id: &str, ips: &[IpAddr]) {
+    let key = normalize_peer_key(peer_id);
+    if key.is_empty() || ips.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let stalled = STALLED_DIRECT_IPS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = stalled.lock() {
+        let entry = guard.entry(key).or_default();
+        entry.retain(|(_, ts)| now.duration_since(*ts) < STALLED_DIRECT_IP_TTL);
+        for &raw in ips {
+            let ip = crate::stun_punch::normalize_ip(raw);
+            if ip.is_unspecified() || ip.is_loopback() || crate::stun_punch::is_lan_ip(ip) {
+                continue;
+            }
+            if let Some(existing) = entry.iter_mut().find(|(s_ip, _)| *s_ip == ip) {
+                existing.1 = now;
+            } else {
+                entry.push((ip, now));
+            }
+        }
+    }
+}
+
+fn prioritize_and_filter_wan_candidates(
+    peer_id: &str,
+    endpoints: Vec<String>,
+    has_relay: bool,
+) -> Vec<String> {
+    let key = normalize_peer_key(peer_id);
+    if key.is_empty() || endpoints.is_empty() {
+        return endpoints;
+    }
+    let now = Instant::now();
+    let verified_ip = VERIFIED_DIRECT_IPS.get().and_then(|m| {
+        m.lock().ok().and_then(|mut g| {
+            let entry = g.get(&key).copied();
+            match entry {
+                Some((ip, ts)) if now.duration_since(ts) < VERIFIED_DIRECT_IP_TTL => Some(ip),
+                Some(_) => {
+                    g.remove(&key);
+                    None
+                }
+                None => None,
+            }
+        })
+    });
+    let stalled_ips: Vec<IpAddr> = STALLED_DIRECT_IPS
+        .get()
+        .and_then(|m| {
+            m.lock().ok().map(|mut g| {
+                if let Some(list) = g.get_mut(&key) {
+                    list.retain(|(_, ts)| now.duration_since(*ts) < STALLED_DIRECT_IP_TTL);
+                    list.iter().map(|(ip, _)| *ip).collect()
+                } else {
+                    Vec::new()
+                }
+            })
+        })
+        .unwrap_or_default();
+
+    let mut filtered: Vec<String> = endpoints
+        .iter()
+        .filter(|ep| {
+            if let Some(wan_ip) = parse_endpoint_wan_ip(ep) {
+                !stalled_ips.contains(&wan_ip)
+            } else {
+                true
+            }
+        })
+        .cloned()
+        .collect();
+
+    // If every candidate was marked stalled and we have no relay fallback, keep them all.
+    if filtered.is_empty() && !has_relay {
+        filtered = endpoints;
+    }
+
+    if let Some(vip) = verified_ip {
+        filtered.sort_by_key(|ep| {
+            if let Some(wan_ip) = parse_endpoint_wan_ip(ep) {
+                if wan_ip == vip {
+                    0u8
+                } else {
+                    1u8
+                }
+            } else {
+                0u8 // Keep LAN candidates alongside/ahead of WAN
+            }
+        });
+    }
+    filtered
+}
+
 async fn connect_byor_relay_v2(
     peer_id: &str,
     ticket: &RelayTicket,
 ) -> Result<ProtocolTcpStream, SignalError> {
-    let target = ticket
-        .endpoint
-        .strip_prefix("tcp://")
-        .unwrap_or(&ticket.endpoint)
-        .trim();
+    let ep = ticket.endpoint.trim();
+    if ep.starts_with("wss://") || ep.starts_with("ws://") {
+        let mut conn = V2Conn::connect_with_retry(ep).await?;
+        let mut pair = Vec::with_capacity(1 + 2 + peer_id.len() + 8 + ticket.token.len());
+        pair.push(RELAY_CLIENT_PAIR);
+        pair.extend_from_slice(&(peer_id.len() as u16).to_be_bytes());
+        pair.extend_from_slice(peer_id.as_bytes());
+        pair.extend_from_slice(&ticket.expires_at_ms.to_be_bytes());
+        pair.extend_from_slice(&ticket.token);
+        conn.send_binary(&pair).await?;
+
+        let status = timeout(V2_REPLY_TIMEOUT, conn.recv_raw_ws_binary())
+            .await
+            .map_err(|_| SignalError::Timeout)??;
+        if status.len() != 1 || status[0] != RELAY_OK {
+            let code = status.first().copied().unwrap_or(0xFF);
+            return Err(SignalError::RelayRefused(format!(
+                "Solunar Relay v2 (WS) rejected pairing (status={code})"
+            )));
+        }
+        return match conn {
+            V2Conn::Ws(ws) => Ok(bridge_ws_to_duplex(ws)),
+            V2Conn::Wss(ws) => Ok(bridge_ws_to_duplex(ws)),
+            V2Conn::Tcp(_) => unreachable!(),
+        };
+    }
+
+    let target = ep.strip_prefix("tcp://").unwrap_or(ep).trim();
     let mut rel = timeout(V2_CONNECT_TIMEOUT, TcpStream::connect(target))
         .await
         .map_err(|_| SignalError::Connect {
@@ -1376,25 +1783,25 @@ async fn connect_byor_relay_v2(
     Ok(ProtocolTcpStream::from_tcp(rel)?)
 }
 
-/// Viewer-only Signal v2 connection attempt:
-/// 1) Pre-probes STUN & binds UDP sockets (IPv4 + optional global IPv6), attaching our
-///    UDP candidates in the Signal v2 request envelope so SolunarDesk 1.0.0 punches back.
-/// 2) Races UDP hole punch + KCP-over-UDP immediately against Direct TCP (250ms head-start for UDP).
-/// 3) Falls back to BYOR Relay v2 if both direct paths fail and the host supplied a `RelayTicket`.
-/// Returns `Ok(None)` if the peer is offline on Signal v2 (allowing clean fallback to legacy 0.6.5).
-pub async fn try_establish_signal_v2(
+enum SingleAttemptOutcome {
+    Connected(EstablishedTransport),
+    Offline,
+    DirectUnreachableNoRelay { detail: String, retryable: bool },
+}
+
+async fn try_establish_signal_v2_once(
     peer_id: &str,
-    signal_server: &str,
+    endpoint: &str,
+    signal_key: &str,
     force_relay: bool,
-) -> Result<Option<EstablishedTransport>, SignalError> {
-    let endpoint = effective_signal_v2_endpoint(signal_server);
-    let local_signal = is_local_signal_endpoint(&endpoint);
+) -> Result<SingleAttemptOutcome, SignalError> {
+    let local_signal = is_local_signal_endpoint(endpoint);
 
     let (conn_res, prepared_udp) = if force_relay {
-        (V2Conn::connect(&endpoint).await, None)
+        (V2Conn::connect_with_retry(endpoint).await, None)
     } else {
         tokio::join!(
-            V2Conn::connect(&endpoint),
+            V2Conn::connect_with_retry(endpoint),
             crate::stun_punch::prepare_udp_punch(local_signal),
         )
     };
@@ -1407,7 +1814,7 @@ pub async fn try_establish_signal_v2(
     // Contains `:c:` so the Signal v2 server treats this viewer ID as ephemeral
     // and never inserts it into its persistent ID ownership table.
     let viewer_id = format!("sdm-{base_tag:08x}:c:{rand_tag:08x}");
-    conn.write_register(&viewer_id).await?;
+    conn.write_register(&viewer_id, signal_key).await?;
 
     let controller_udp_csv = prepared_udp
         .as_ref()
@@ -1420,7 +1827,7 @@ pub async fn try_establish_signal_v2(
         })
         .unwrap_or_default();
 
-    // Prefer FIPS 203 hybrid X25519 + ML-KEM-768 (matching SolunarDesk 1.0.0 default),
+    // Prefer FIPS 203 hybrid X25519 + ML-KEM-768 (matching SolunarDesk 1.0.x default),
     // with automatic classical X25519 fallback.
     let pqc_client = PqcClientState::new().ok();
     let (suite_id, kem_blob, classical_keys) = match pqc_client.as_ref() {
@@ -1449,7 +1856,7 @@ pub async fn try_establish_signal_v2(
         .await
         .map_err(|_| SignalError::Timeout)??;
     let Some(reply) = reply_opt else {
-        return Ok(None);
+        return Ok(SingleAttemptOutcome::Offline);
     };
 
     let (payload, host_sign_pk) = match (pqc_client.as_ref(), classical_keys.as_ref()) {
@@ -1463,10 +1870,17 @@ pub async fn try_establish_signal_v2(
     let relay_ticket = payload
         .ticket
         .filter(|t| !t.endpoint.trim().is_empty() && !t.token.is_empty());
+    let (raw_direct, relay_errors) = split_direct_and_relay_errors(&payload.direct_endpoints);
+    let prioritized_direct =
+        prioritize_and_filter_wan_candidates(peer_id, raw_direct, relay_ticket.is_some());
 
     if !force_relay {
-        let udp_candidates = extract_udp_candidates(&payload.direct_endpoints);
-        let tcp_candidates = extract_tcp_candidates(&payload.direct_endpoints);
+        let udp_candidates = extract_udp_candidates(&prioritized_direct);
+        let tcp_candidates = extract_tcp_candidates(&prioritized_direct);
+        let tried_wan_ips: Vec<IpAddr> = prioritized_direct
+            .iter()
+            .filter_map(|ep| parse_endpoint_wan_ip(ep))
+            .collect();
 
         let has_udp = prepared_udp.is_some() && !udp_candidates.is_empty();
         let has_tcp = !tcp_candidates.is_empty();
@@ -1544,7 +1958,10 @@ pub async fn try_establish_signal_v2(
                 let direct_done_before_budget = tokio::select! {
                     res = &mut direct_fut => {
                         if let Some(est) = res {
-                            return Ok(Some(est));
+                            if let Some(&first_ip) = tried_wan_ips.first() {
+                                record_verified_direct_ip(peer_id, first_ip);
+                            }
+                            return Ok(SingleAttemptOutcome::Connected(est));
                         }
                         true
                     }
@@ -1552,8 +1969,9 @@ pub async fn try_establish_signal_v2(
                 };
 
                 if direct_done_before_budget {
+                    record_stalled_direct_ips(peer_id, &tried_wan_ips);
                     let stream = connect_byor_relay_v2(peer_id, &ticket).await?;
-                    return Ok(Some(EstablishedTransport {
+                    return Ok(SingleAttemptOutcome::Connected(EstablishedTransport {
                         stream,
                         transport: TransportKind::Relay,
                         signed_id_pk: Vec::new(),
@@ -1575,14 +1993,18 @@ pub async fn try_establish_signal_v2(
                         res = &mut direct_fut, if !direct_done => {
                             direct_done = true;
                             if let Some(est) = res {
-                                return Ok(Some(est));
+                                if let Some(&first_ip) = tried_wan_ips.first() {
+                                    record_verified_direct_ip(peer_id, first_ip);
+                                }
+                                return Ok(SingleAttemptOutcome::Connected(est));
                             }
                         }
                         res = &mut relay_fut, if !relay_done => {
                             relay_done = true;
                             match res {
                                 Ok(stream) => {
-                                    return Ok(Some(EstablishedTransport {
+                                    record_stalled_direct_ips(peer_id, &tried_wan_ips);
+                                    return Ok(SingleAttemptOutcome::Connected(EstablishedTransport {
                                         stream,
                                         transport: TransportKind::Relay,
                                         signed_id_pk: Vec::new(),
@@ -1598,15 +2020,21 @@ pub async fn try_establish_signal_v2(
                         }
                     }
                 }
+                record_stalled_direct_ips(peer_id, &tried_wan_ips);
                 if let Some(e) = relay_err {
                     return Err(e);
                 }
             } else if let Some(est) = direct_fut.await {
-                return Ok(Some(est));
+                if let Some(&first_ip) = tried_wan_ips.first() {
+                    record_verified_direct_ip(peer_id, first_ip);
+                }
+                return Ok(SingleAttemptOutcome::Connected(est));
+            } else {
+                record_stalled_direct_ips(peer_id, &tried_wan_ips);
             }
         } else if let Some(ticket) = relay_ticket {
             let stream = connect_byor_relay_v2(peer_id, &ticket).await?;
-            return Ok(Some(EstablishedTransport {
+            return Ok(SingleAttemptOutcome::Connected(EstablishedTransport {
                 stream,
                 transport: TransportKind::Relay,
                 signed_id_pk: Vec::new(),
@@ -1619,7 +2047,7 @@ pub async fn try_establish_signal_v2(
         }
     } else if let Some(ticket) = relay_ticket {
         let stream = connect_byor_relay_v2(peer_id, &ticket).await?;
-        return Ok(Some(EstablishedTransport {
+        return Ok(SingleAttemptOutcome::Connected(EstablishedTransport {
             stream,
             transport: TransportKind::Relay,
             signed_id_pk: Vec::new(),
@@ -1631,29 +2059,222 @@ pub async fn try_establish_signal_v2(
         }));
     }
 
-    Err(SignalError::Connect {
-        addr: peer_id.to_string(),
-        detail: "Direct UDP/KCP and TCP candidates unreachable and host has no BYOR Relay v2"
+    if !relay_errors.is_empty() {
+        return Err(SignalError::RelayRefused(format!(
+            "Direct P2P unreachable and host BYOR Relay v2 failed ({})",
+            relay_errors.join(", ")
+        )));
+    }
+    Ok(SingleAttemptOutcome::DirectUnreachableNoRelay {
+        detail: "Direct UDP/SLNP and TCP candidates unreachable and host has no BYOR Relay v2"
             .to_string(),
+        retryable: !force_relay,
     })
 }
 
-/// One-shot real-time online peer query over Signal v2 (`0x06` -> `0x07`).
+/// Viewer-only Signal v2 connection attempt:
+/// 1) Pre-probes STUN & binds UDP sockets (IPv4 + optional global IPv6), attaching our
+///    UDP candidates in the Signal v2 request envelope so SolunarDesk 1.0.1 punches back.
+/// 2) Authenticates registration with `0x0b` access key MAC when `signal_key` is set, and
+///    enforces TOFU Ed25519 host identity key pinning on reply verification.
+/// 3) Races UDP hole punch + SLNP-over-UDP immediately against Direct TCP (250ms head-start),
+///    with Make-Before-Abort BYOR Relay v2 (`wss://`/`ws://`/`tcp://`) and one fast retry
+///    when direct-only punching fails in `< 7s`.
+/// Returns `Ok(None)` if the peer is offline on Signal v2 (allowing clean fallback to legacy 0.6.5).
+pub async fn try_establish_signal_v2(
+    peer_id: &str,
+    signal_server: &str,
+    signal_key: &str,
+    force_relay: bool,
+) -> Result<Option<EstablishedTransport>, SignalError> {
+    let endpoint = effective_signal_v2_endpoint(signal_server);
+    let started = Instant::now();
+
+    match try_establish_signal_v2_once(peer_id, &endpoint, signal_key, force_relay).await? {
+        SingleAttemptOutcome::Connected(est) => Ok(Some(est)),
+        SingleAttemptOutcome::Offline => Ok(None),
+        SingleAttemptOutcome::DirectUnreachableNoRelay { detail, retryable } => {
+            if retryable && started.elapsed() < FAST_DIRECT_RETRY_THRESHOLD {
+                match try_establish_signal_v2_once(peer_id, &endpoint, signal_key, force_relay)
+                    .await?
+                {
+                    SingleAttemptOutcome::Connected(est) => return Ok(Some(est)),
+                    SingleAttemptOutcome::Offline => return Ok(None),
+                    SingleAttemptOutcome::DirectUnreachableNoRelay { detail: d2, .. } => {
+                        return Err(SignalError::Connect {
+                            addr: peer_id.to_string(),
+                            detail: d2,
+                        });
+                    }
+                }
+            }
+            Err(SignalError::Connect {
+                addr: peer_id.to_string(),
+                detail,
+            })
+        }
+    }
+}
+
+fn is_direct_ip_target(target: &str) -> bool {
+    let s = target.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s.parse::<IpAddr>().is_ok() || s.parse::<SocketAddr>().is_ok() {
+        return true;
+    }
+    if let Some((host, port_s)) = s.rsplit_once(':') {
+        let host_clean = host.trim_matches(|c| c == '[' || c == ']');
+        if !host_clean.is_empty() && port_s.parse::<u16>().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+async fn probe_direct_ip_online(target: &str) -> bool {
+    let trimmed = target.trim();
+    let addrs: Vec<String> = if trimmed.parse::<SocketAddr>().is_ok()
+        || (trimmed.starts_with('[') && trimmed.contains("]:"))
+        || (trimmed.matches(':').count() == 1
+            && trimmed
+                .rsplit_once(':')
+                .is_some_and(|(_, p)| p.parse::<u16>().is_ok()))
+    {
+        vec![trimmed.to_string()]
+    } else if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        vec![
+            format!("[{trimmed}]:{DEFAULT_DIRECT_PORT}"),
+            format!("[{trimmed}]:{DEFAULT_RENDEZVOUS_PORT}"),
+        ]
+    } else {
+        vec![
+            format!("{trimmed}:{DEFAULT_DIRECT_PORT}"),
+            format!("{trimmed}:{DEFAULT_RENDEZVOUS_PORT}"),
+        ]
+    };
+
+    let mut set = JoinSet::new();
+    for addr in addrs {
+        set.spawn(async move {
+            matches!(
+                timeout(DIRECT_ONLINE_PROBE_TIMEOUT, TcpStream::connect(&addr)).await,
+                Ok(Ok(_))
+            )
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if matches!(res, Ok(true)) {
+            set.abort_all();
+            return true;
+        }
+    }
+    false
+}
+
+/// Real-time online peer query with in-memory TTL caching (`20s` when all queried peers are
+/// online, `5s` when any peer is offline). Partitions direct-IP targets (concurrent TCP probe
+/// on `21118`/`21116` or explicit port) from Signal v2 numeric peer IDs (`0x06` -> `0x07`).
 pub async fn query_online_peers(
     signal_server: &str,
     ids: &[String],
 ) -> Result<Vec<String>, SignalError> {
-    if ids.is_empty() {
+    let mut normalized: Vec<String> = ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.len() <= MAX_ID_BYTES)
+        .collect();
+    if normalized.is_empty() {
         return Ok(Vec::new());
     }
+    normalized.sort();
+    normalized.dedup();
+    normalized.truncate(MAX_QUERY_IDS);
+
     let endpoint = effective_signal_v2_endpoint(signal_server);
-    let mut conn = timeout(V2_QUERY_TIMEOUT, V2Conn::connect(&endpoint))
-        .await
-        .map_err(|_| SignalError::Timeout)??;
-    conn.write_query_online(ids).await?;
-    timeout(V2_QUERY_TIMEOUT, conn.read_online_result())
-        .await
-        .map_err(|_| SignalError::Timeout)?
+    let cache_key = format!("{endpoint}|{}", normalized.join(","));
+    if let Some(cache) = ONLINE_QUERY_CACHE.get() {
+        if let Ok(guard) = cache.lock() {
+            if let Some((cached_online, cached_at, ttl)) = guard.get(&cache_key) {
+                if cached_at.elapsed() < *ttl {
+                    return Ok(cached_online.clone());
+                }
+            }
+        }
+    }
+
+    let mut direct_targets = Vec::new();
+    let mut signal_ids = Vec::new();
+    for id in &normalized {
+        if is_direct_ip_target(id) {
+            direct_targets.push(id.clone());
+        } else {
+            signal_ids.push(id.clone());
+        }
+    }
+
+    let direct_fut = async {
+        let mut set = JoinSet::new();
+        for target in direct_targets {
+            set.spawn(async move {
+                if probe_direct_ip_online(&target).await {
+                    Some(target)
+                } else {
+                    None
+                }
+            });
+        }
+        let mut out = Vec::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(t)) = res {
+                out.push(t);
+            }
+        }
+        out
+    };
+
+    let signal_fut = async {
+        if signal_ids.is_empty() {
+            return Ok::<Vec<String>, SignalError>(Vec::new());
+        }
+        let mut conn = timeout(V2_QUERY_TIMEOUT, V2Conn::connect_with_retry(&endpoint))
+            .await
+            .map_err(|_| SignalError::Timeout)??;
+        conn.write_query_online(&signal_ids).await?;
+        timeout(V2_QUERY_TIMEOUT, conn.read_online_result())
+            .await
+            .map_err(|_| SignalError::Timeout)?
+    };
+
+    let (direct_online, signal_res) = tokio::join!(direct_fut, signal_fut);
+    let mut online = direct_online;
+    match signal_res {
+        Ok(sig_online) => {
+            for id in sig_online {
+                if !online.contains(&id) {
+                    online.push(id);
+                }
+            }
+        }
+        Err(e) if online.is_empty() && !signal_ids.is_empty() => return Err(e),
+        Err(_) => {}
+    }
+
+    let all_online = normalized.iter().all(|id| online.contains(id));
+    let ttl = if all_online {
+        ONLINE_QUERY_CACHE_TTL
+    } else {
+        ONLINE_QUERY_OFFLINE_CACHE_TTL
+    };
+    let cache = ONLINE_QUERY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 64 {
+            guard.retain(|_, (_, ts, t)| ts.elapsed() < *t);
+        }
+        guard.insert(cache_key, (online.clone(), Instant::now(), ttl));
+    }
+    Ok(online)
 }
 
 #[cfg(test)]
@@ -1877,5 +2498,122 @@ mod tests {
         let mut downgrade = reply.clone();
         downgrade.suite_id = SUITE_X25519;
         assert!(open_pqc_host_reply("sdm-1:c:2", "host-pqc", 2026, &pqc_cli, &downgrade).is_err());
+    }
+
+    #[test]
+    fn register_access_mac_and_tofu_host_key_pinning() {
+        let nonce = [0xAAu8; 32];
+        let pk = [0xBBu8; 32];
+        let mac1 = compute_register_access_mac("secret-key", "sdm-1:c:2", &nonce, &pk);
+        let mac2 = compute_register_access_mac("secret-key", "sdm-1:c:2", &nonce, &pk);
+        let mac3 = compute_register_access_mac("other-key", "sdm-1:c:2", &nonce, &pk);
+        assert_eq!(mac1, mac2);
+        assert_ne!(mac1, mac3);
+
+        let peer = "tofu-test-peer-101";
+        let pk_a = [0x12u8; 32];
+        let pk_b = [0x34u8; 32];
+        clear_pinned_host_key(peer);
+        assert!(verify_or_pin_host_pk(peer, &pk_a).is_ok());
+        assert!(verify_or_pin_host_pk("tofu-test-peer-101 ", &pk_a).is_ok());
+        assert!(verify_or_pin_host_pk(peer, &pk_b).is_err());
+
+        clear_pinned_host_key(peer);
+        assert!(verify_or_pin_host_pk(peer, &pk_b).is_ok());
+        clear_pinned_host_key(peer);
+    }
+
+    #[test]
+    fn split_relay_errors_and_prioritize_wan_candidates() {
+        let eps = vec![
+            "udp://203.0.113.10:50000".to_string(),
+            "relay_err:relay_auth_failed".to_string(),
+            "tcp://192.168.1.50:21118".to_string(),
+            "udp://198.51.100.20:50001".to_string(),
+            "relay_err:relay_auth_failed".to_string(),
+        ];
+        let (direct, errs) = split_direct_and_relay_errors(&eps);
+        assert_eq!(errs, vec!["relay_auth_failed"]);
+        assert_eq!(direct.len(), 3);
+
+        let peer = "wan-cache-test-peer-101";
+        let stalled_ip: IpAddr = "203.0.113.10".parse().unwrap();
+        let verified_ip: IpAddr = "198.51.100.20".parse().unwrap();
+        record_stalled_direct_ips(peer, &[stalled_ip]);
+        record_verified_direct_ip(peer, verified_ip);
+
+        let ranked = prioritize_and_filter_wan_candidates(peer, direct.clone(), true);
+        assert!(!ranked.iter().any(|e| e.contains("203.0.113.10")));
+        assert!(ranked.iter().any(|e| e.contains("198.51.100.20")));
+        assert!(ranked.iter().any(|e| e.contains("192.168.1.50")));
+    }
+
+    #[tokio::test]
+    async fn query_online_peers_probes_direct_ip_and_caches() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let target = addr.to_string();
+        let online = query_online_peers("", std::slice::from_ref(&target))
+            .await
+            .unwrap();
+        assert_eq!(online, vec![target.clone()]);
+
+        // Drop listener; cached result (20s TTL for all-online) must still return online immediately.
+        accept_task.abort();
+        let cached = query_online_peers("", std::slice::from_ref(&target))
+            .await
+            .unwrap();
+        assert_eq!(cached, vec![target]);
+    }
+
+    #[tokio::test]
+    async fn connect_byor_relay_v2_ws_pairing_and_duplex_echo() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                sock.read_exact(&mut b).await.unwrap();
+                req_buf.push(b[0]);
+                if req_buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let resp = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n";
+            sock.write_all(resp).await.unwrap();
+
+            // Read pairing frame (0x11)
+            let (_fin, op, pair_data) = read_ws_frame(&mut sock, 4096).await.unwrap();
+            assert_eq!(op, 0x2);
+            assert_eq!(pair_data[0], RELAY_CLIENT_PAIR);
+
+            // Send unmasked server WS binary frame with RELAY_OK (0x00)
+            sock.write_all(&[0x82, 0x01, RELAY_OK]).await.unwrap();
+
+            // Echo one framed payload back to client
+            let (_fin2, op2, payload) = read_ws_frame(&mut sock, 4096).await.unwrap();
+            assert_eq!(op2, 0x2);
+            let mut out = vec![0x82, payload.len() as u8];
+            out.extend_from_slice(&payload);
+            sock.write_all(&out).await.unwrap();
+        });
+
+        let ticket = RelayTicket {
+            endpoint: format!("ws://{addr}/relay"),
+            expires_at_ms: now_ms() + 60_000,
+            token: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        };
+        let mut proto = connect_byor_relay_v2("178777368", &ticket).await.unwrap();
+        proto.send_frame(b"hello-slnp-ws").await.unwrap();
+        let echo = proto.recv_frame().await.unwrap();
+        assert_eq!(echo, b"hello-slnp-ws");
+        server.await.unwrap();
     }
 }

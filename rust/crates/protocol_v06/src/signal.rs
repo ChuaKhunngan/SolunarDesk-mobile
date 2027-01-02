@@ -337,7 +337,14 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
         } else {
             ""
         };
-        match crate::signal_v2::try_establish_signal_v2(&cfg.target, v2_addr, cfg.force_relay).await {
+        match crate::signal_v2::try_establish_signal_v2(
+            &cfg.target,
+            v2_addr,
+            &cfg.signal_key,
+            cfg.force_relay,
+        )
+        .await
+        {
             Ok(Some(est)) => return Ok(est),
             Ok(None) => {
                 if explicit_v2 {

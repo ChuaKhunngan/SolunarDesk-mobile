@@ -520,3 +520,17 @@ pub unsafe extern "C" fn sm_query_online_peers(
     *buf.add(copy_len) = 0;
     copy_len
 }
+
+/// Clears any TOFU-pinned Ed25519 host identity key for `peer_id_utf8`.
+///
+/// # Safety
+/// `peer_id_utf8` must be a valid NUL-terminated UTF-8 C string or null.
+#[no_mangle]
+pub unsafe extern "C" fn sm_reset_pinned_host_key(peer_id_utf8: *const c_char) {
+    if peer_id_utf8.is_null() {
+        return;
+    }
+    if let Ok(peer_id) = CStr::from_ptr(peer_id_utf8).to_str() {
+        protocol_v06::clear_pinned_host_key(peer_id);
+    }
+}

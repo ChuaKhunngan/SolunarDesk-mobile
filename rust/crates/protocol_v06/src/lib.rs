@@ -22,4 +22,4 @@ pub use kernel::{
     RemoteDisplay, RemotePeerInfo, TransportKind, VideoCodec, DEFAULT_DIRECT_PORT,
     DEFAULT_RELAY_PORT, DEFAULT_RENDEZVOUS_PORT, DEFAULT_SIGNAL_KEY, DEFAULT_SIGNAL_SERVER,
 };
-pub use signal_v2::{query_online_peers, DEFAULT_SIGNAL_V2_URL};
+pub use signal_v2::{clear_pinned_host_key, query_online_peers, DEFAULT_SIGNAL_V2_URL};

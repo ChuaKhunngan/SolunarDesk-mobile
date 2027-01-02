@@ -248,6 +248,9 @@ typedef _QueryOnlineDart = int Function(
   int,
 );
 
+typedef _ResetPinnedHostKeyNative = ffi.Void Function(ffi.Pointer<Utf8>);
+typedef _ResetPinnedHostKeyDart = void Function(ffi.Pointer<Utf8>);
+
 Set<String> _queryOnlinePeersSync((String signalServer, String idsCsv) args) {
   if (!Platform.isAndroid) return const {};
   try {
@@ -312,6 +315,7 @@ class MobileCoreBridge {
   _ReadStringBufDart? _peerMeta;
   _ReadStringBufDart? _lastError;
   _TelemetryDart? _telemetry;
+  _ResetPinnedHostKeyDart? _resetPinnedHostKey;
 
   final Map<int, _MockState> _mockSessions = {};
   int _nextMockHandle = 1;
@@ -404,6 +408,8 @@ class MobileCoreBridge {
       _telemetry = lib.lookupFunction<_TelemetryNative, _TelemetryDart>(
         'sm_session_telemetry',
       );
+      _resetPinnedHostKey = lib.lookupFunction<_ResetPinnedHostKeyNative,
+          _ResetPinnedHostKeyDart>('sm_reset_pinned_host_key');
       _nativeReady = true;
     } catch (_) {
       _nativeReady = false;
@@ -763,6 +769,18 @@ class MobileCoreBridge {
     if (cleaned.isEmpty) return const {};
     final csv = cleaned.join(',');
     return Isolate.run(() => _queryOnlinePeersSync((signalServer, csv)));
+  }
+
+  void resetPinnedHostKey(String peerId) {
+    if (!_nativeReady || _resetPinnedHostKey == null) return;
+    final cleaned = peerId.replaceAll(RegExp(r'\s+'), '').trim();
+    if (cleaned.isEmpty) return;
+    final ptr = cleaned.toNativeUtf8();
+    try {
+      _resetPinnedHostKey!(ptr);
+    } finally {
+      malloc.free(ptr);
+    }
   }
 }
 
