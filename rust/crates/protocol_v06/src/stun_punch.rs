@@ -20,11 +20,15 @@ const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const PUNCH_PROBE: [u8; 4] = *b"RDP?";
 const PUNCH_ACK: [u8; 4] = *b"RDP!";
 const PUNCH_PACKET_LEN: usize = 12;
+const PUNCH_MTU_PROBE: [u8; 4] = *b"RDM?";
+const PUNCH_MTU_ACK: [u8; 4] = *b"RDM!";
+const PUNCH_MTU_PACKET_LEN: usize = 1200;
 
 const STUN_PROBE_TIMEOUT: Duration = Duration::from_millis(900);
 const STUN_MULTI_DRAIN: Duration = Duration::from_millis(220);
 const LAN_HEAD_START: Duration = Duration::from_millis(400);
 const PHASE1_EXACT_DURATION: Duration = Duration::from_millis(350);
+const MTU_VERIFY_FALLBACK_WINDOW: Duration = Duration::from_millis(1200);
 
 const STUN_EXTRA_SAMPLE_SOCKETS: usize = 3;
 const HARD_NAT_EXTRA_SOCKETS: usize = 12;
@@ -250,6 +254,20 @@ pub fn decode_punch_tid(packet: &[u8], tag: &[u8; 4]) -> Option<u64> {
     packet[4..].try_into().ok().map(u64::from_le_bytes)
 }
 
+pub fn encode_mtu_punch_packet(tag: &[u8; 4], tid: u64) -> [u8; PUNCH_MTU_PACKET_LEN] {
+    let mut pkt = [0u8; PUNCH_MTU_PACKET_LEN];
+    pkt[..4].copy_from_slice(tag);
+    pkt[4..12].copy_from_slice(&tid.to_le_bytes());
+    pkt
+}
+
+pub fn decode_mtu_punch_tid(packet: &[u8], tag: &[u8; 4]) -> Option<u64> {
+    if packet.len() != PUNCH_MTU_PACKET_LEN || packet[..4] != tag[..] {
+        return None;
+    }
+    packet[4..12].try_into().ok().map(u64::from_le_bytes)
+}
+
 fn discover_outbound_lan_v4() -> Option<Ipv4Addr> {
     for target in ["223.5.5.5:53", "1.1.1.1:80", "8.8.8.8:53"] {
         if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
@@ -376,11 +394,12 @@ async fn probe_socket_stun(
 /// servers to discover reflexive WAN candidates & NAT symmetry, and prepares
 /// extra sockets for symmetric/multi-egress NAT traversal.
 pub async fn prepare_udp_punch(is_local_signal: bool) -> Option<PreparedUdpPunch> {
-    let primary = Arc::new(UdpSocket::bind("0.0.0.0:0").await.ok()?);
-    let local_port = primary.local_addr().ok()?.port();
+    let mut primary = Arc::new(UdpSocket::bind("0.0.0.0:0").await.ok()?);
+    let mut local_port = primary.local_addr().ok()?.port();
 
     let mut candidates_v4 = Vec::new();
-    if let Some(lan_ip) = discover_outbound_lan_v4() {
+    let lan_v4 = discover_outbound_lan_v4();
+    if let Some(lan_ip) = lan_v4 {
         push_unique_addr(&mut candidates_v4, SocketAddr::new(IpAddr::V4(lan_ip), local_port));
     }
 
@@ -421,7 +440,11 @@ pub async fn prepare_udp_punch(is_local_signal: bool) -> Option<PreparedUdpPunch
             for (idx, sock) in extras.iter().enumerate() {
                 let s = sock.clone();
                 let srvs = servers_arc.clone();
+                // Stagger extra STUN sample sockets so CGNAT/router UDP burst limiters
+                // don't drop the primary socket's STUN probe.
+                let delay_ms = 15 * (idx as u64 + 1);
                 set.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     (idx + 1, probe_socket_stun(&s, &srvs, STUN_PROBE_TIMEOUT).await)
                 });
             }
@@ -429,14 +452,46 @@ pub async fn prepare_udp_punch(is_local_signal: bool) -> Option<PreparedUdpPunch
             let mut primary_ports = HashSet::new();
             let mut public_ips = Vec::new();
             let mut primary_mapped_port = 0u16;
+            let mut extra_mapped: Vec<(usize, Vec<SocketAddr>)> = Vec::new();
 
             while let Some(Ok((idx, addrs))) = set.join_next().await {
-                for addr in addrs {
+                for &addr in &addrs {
                     if !is_lan_ip(addr.ip()) && !public_ips.contains(&addr.ip()) {
                         public_ips.push(addr.ip());
                     }
-                    if idx == 0 {
+                }
+                if idx == 0 {
+                    for addr in addrs {
                         if primary_mapped_port == 0 {
+                            primary_mapped_port = addr.port();
+                        }
+                        primary_ports.insert(addr.port());
+                        push_unique_addr(&mut candidates_v4, addr);
+                    }
+                } else if !addrs.is_empty() {
+                    extra_mapped.push((idx - 1, addrs));
+                }
+            }
+
+            // If the primary socket's STUN probe was dropped while an extra socket
+            // obtained a valid public reflexive mapping, promote that extra socket.
+            if primary_mapped_port == 0 {
+                if let Some((best_idx, best_addrs)) = extra_mapped
+                    .into_iter()
+                    .find(|(_, addrs)| addrs.iter().any(|a| !is_lan_ip(a.ip()) && a.port() > 0))
+                {
+                    std::mem::swap(&mut primary, &mut extras[best_idx]);
+                    if let Ok(la) = primary.local_addr() {
+                        local_port = la.port();
+                        if let Some(lan_ip) = lan_v4 {
+                            push_unique_addr(
+                                &mut candidates_v4,
+                                SocketAddr::new(IpAddr::V4(lan_ip), local_port),
+                            );
+                        }
+                    }
+                    for addr in best_addrs {
+                        if primary_mapped_port == 0 && addr.port() > 0 {
                             primary_mapped_port = addr.port();
                         }
                         primary_ports.insert(addr.port());
@@ -461,7 +516,9 @@ pub async fn prepare_udp_punch(is_local_signal: bool) -> Option<PreparedUdpPunch
                 }
             }
 
-            if port_symmetric || egress_varies {
+            // Spawn birthday-paradox extra sockets only under true port-symmetric NAT,
+            // avoiding unnecessary UDP burst floods before SLNP handshake on cone NATs.
+            if port_symmetric {
                 for _ in 0..HARD_NAT_EXTRA_SOCKETS {
                     if let Ok(s) = UdpSocket::bind("0.0.0.0:0").await {
                         extras.push(Arc::new(s));
@@ -587,6 +644,7 @@ async fn punch_family(
     rand::rngs::OsRng.fill_bytes(&mut tid_bytes);
     let tid = u64::from_le_bytes(tid_bytes);
     let probe = encode_punch_packet(&PUNCH_PROBE, tid);
+    let mtu_probe = encode_mtu_punch_packet(&PUNCH_MTU_PROBE, tid);
 
     let (rx_tx, mut rx_rx) = mpsc::channel::<(usize, Vec<u8>, SocketAddr)>(64);
     let mut recv_tasks = JoinSet::new();
@@ -609,7 +667,7 @@ async fn punch_family(
         .collect::<HashSet<_>>()
         .len();
     let deadline_dur = if pub_ip_count > 1 {
-        Duration::from_secs(5)
+        Duration::from_secs(6)
     } else {
         Duration::from_secs(3)
     };
@@ -629,14 +687,29 @@ async fn punch_family(
     };
     let max_interval = Duration::from_millis(220);
     let mut seen_peers: Vec<SocketAddr> = Vec::new();
+    let mut mtu_pending: Vec<(usize, SocketAddr)> = Vec::new();
+    let mut first_small_ack_at: Option<Instant> = None;
 
     let result = loop {
-        if Instant::now() >= deadline {
-            break None;
+        let effective_deadline = first_small_ack_at
+            .map(|t| (t + MTU_VERIFY_FALLBACK_WINDOW).min(deadline))
+            .unwrap_or(deadline);
+        if Instant::now() >= effective_deadline {
+            break mtu_pending.first().map(|&(idx, peer)| UdpPunchWin {
+                socket: sockets[idx].clone(),
+                peer,
+                is_lan: is_lan_ip(peer.ip()) || peer.ip().is_loopback(),
+                is_ipv6,
+            });
         }
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => {
-                break None;
+            _ = tokio::time::sleep_until(effective_deadline) => {
+                break mtu_pending.first().map(|&(idx, peer)| UdpPunchWin {
+                    socket: sockets[idx].clone(),
+                    peer,
+                    is_lan: is_lan_ip(peer.ip()) || peer.ip().is_loopback(),
+                    is_ipv6,
+                });
             }
             _ = tokio::time::sleep_until(next_probe) => {
                 let elapsed = started.elapsed();
@@ -660,12 +733,15 @@ async fn punch_family(
                         let _ = sock.send_to(&probe, dest).await;
                     }
                 }
+                for &(idx, peer) in &mtu_pending {
+                    let _ = sockets[idx].send_to(&mtu_probe, peer).await;
+                }
                 retry = std::cmp::min(retry.mul_f64(1.5), max_interval);
                 next_probe = Instant::now() + retry;
             }
             Some((idx, bytes, raw_from)) = rx_rx.recv() => {
                 let from = normalize_socket_addr(raw_from);
-                if decode_punch_tid(&bytes, &PUNCH_ACK) == Some(tid) {
+                if decode_mtu_punch_tid(&bytes, &PUNCH_MTU_ACK) == Some(tid) {
                     let win_sock = sockets[idx].clone();
                     break Some(UdpPunchWin {
                         socket: win_sock,
@@ -673,6 +749,28 @@ async fn punch_family(
                         is_lan: is_lan_ip(from.ip()) || from.ip().is_loopback(),
                         is_ipv6,
                     });
+                } else if let Some(peer_tid) = decode_mtu_punch_tid(&bytes, &PUNCH_MTU_PROBE) {
+                    if !seen_peers.contains(&from) && seen_peers.len() < 8 {
+                        seen_peers.push(from);
+                    }
+                    let sock = &sockets[idx];
+                    let _ = sock.send_to(&encode_mtu_punch_packet(&PUNCH_MTU_ACK, peer_tid), from).await;
+                } else if decode_punch_tid(&bytes, &PUNCH_ACK) == Some(tid) {
+                    let is_lan = is_lan_ip(from.ip()) || from.ip().is_loopback();
+                    if is_lan {
+                        let win_sock = sockets[idx].clone();
+                        break Some(UdpPunchWin {
+                            socket: win_sock,
+                            peer: from,
+                            is_lan: true,
+                            is_ipv6,
+                        });
+                    }
+                    if !mtu_pending.iter().any(|&(i, p)| i == idx && p == from) {
+                        mtu_pending.push((idx, from));
+                    }
+                    first_small_ack_at.get_or_insert_with(Instant::now);
+                    let _ = sockets[idx].send_to(&mtu_probe, from).await;
                 } else if let Some(peer_tid) = decode_punch_tid(&bytes, &PUNCH_PROBE) {
                     if !seen_peers.contains(&from) && seen_peers.len() < 8 {
                         seen_peers.push(from);
@@ -799,6 +897,12 @@ mod tests {
         let pkt = encode_punch_packet(&PUNCH_PROBE, tid);
         assert_eq!(decode_punch_tid(&pkt, &PUNCH_PROBE), Some(tid));
         assert_eq!(decode_punch_tid(&pkt, &PUNCH_ACK), None);
+
+        let mtu_pkt = encode_mtu_punch_packet(&PUNCH_MTU_PROBE, tid);
+        assert_eq!(mtu_pkt.len(), PUNCH_MTU_PACKET_LEN);
+        assert_eq!(decode_mtu_punch_tid(&mtu_pkt, &PUNCH_MTU_PROBE), Some(tid));
+        assert_eq!(decode_mtu_punch_tid(&mtu_pkt, &PUNCH_MTU_ACK), None);
+        assert_eq!(decode_punch_tid(&mtu_pkt, &PUNCH_PROBE), None);
     }
 
     #[tokio::test]

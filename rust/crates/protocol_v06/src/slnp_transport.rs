@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -72,6 +72,245 @@ const HKDF_INFO_KEYS: &[u8] = b"SLNP-v2-X25519-MLKEM768|epoch-0|keys";
 
 const PATH_CHALLENGE_MIN_LEN: usize = 20;
 const MAX_BRIDGE_FRAME_LEN: usize = 32 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// WAN RFC 6347 DTLS 1.2 Carrier Framing (Clean-Room Interop with Desktop 1.0.1)
+// ---------------------------------------------------------------------------
+
+pub(crate) mod dtls_carrier {
+    use super::{IpAddr, SocketAddr, PKT_HELLO, PKT_HELLO_ACK, SLNP_HEADER_LEN, SLNP_MAGIC};
+
+    pub const DTLS_CONTENT_HANDSHAKE: u8 = 0x16;
+    pub const DTLS_CONTENT_APP_DATA: u8 = 0x17;
+    pub const DTLS_VERSION_1_2: [u8; 2] = [0xfe, 0xfd];
+    pub const DTLS_RECORD_HEADER_LEN: usize = 13;
+    pub const DTLS_HANDSHAKE_HEADER_LEN: usize = 12;
+    pub const DTLS_HANDSHAKE_FRAG_MAX: usize = 600;
+    pub const DTLS_MAX_HANDSHAKE_LEN: usize = 2048;
+
+    /// Returns true when `peer` is a public WAN address (activating RFC 6347 DTLS 1.2
+    /// carrier framing). LAN and loopback peers stay raw `SLNP` with zero overhead.
+    pub fn is_wan_peer(peer: SocketAddr) -> bool {
+        match peer.ip() {
+            IpAddr::V4(v4) => is_public_v4(v4),
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    is_public_v4(v4)
+                } else {
+                    let seg0 = v6.segments()[0];
+                    !v6.is_loopback()
+                        && !v6.is_unspecified()
+                        && !v6.is_multicast()
+                        && (seg0 & 0xfe00) != 0xfc00
+                        && (seg0 & 0xffc0) != 0xfe80
+                }
+            }
+        }
+    }
+
+    fn is_public_v4(v4: std::net::Ipv4Addr) -> bool {
+        !v4.is_private()
+            && !v4.is_loopback()
+            && !v4.is_link_local()
+            && !v4.is_unspecified()
+            && !v4.is_broadcast()
+            && !v4.is_multicast()
+    }
+
+    pub struct DtlsCarrierTx {
+        enabled: bool,
+        hs_record_seq: u64,
+        app_record_seq: u64,
+        hs_msg_seq: u16,
+    }
+
+    impl DtlsCarrierTx {
+        pub fn new(enabled: bool) -> Self {
+            Self {
+                enabled,
+                hs_record_seq: 0,
+                app_record_seq: 0,
+                hs_msg_seq: 0,
+            }
+        }
+
+        pub fn wrap_into(&mut self, pkt: &[u8], out: &mut Vec<Vec<u8>>) {
+            out.clear();
+            if !self.enabled {
+                out.push(pkt.to_vec());
+                return;
+            }
+
+            if pkt.len() >= SLNP_HEADER_LEN
+                && pkt[0..4] == SLNP_MAGIC
+                && (pkt[5] == PKT_HELLO || pkt[5] == PKT_HELLO_ACK)
+                && pkt.len() <= DTLS_MAX_HANDSHAKE_LEN
+            {
+                let msg_type = if pkt[5] == PKT_HELLO { 0x01u8 } else { 0x02u8 };
+                let msg_seq = self.hs_msg_seq;
+                self.hs_msg_seq = self.hs_msg_seq.wrapping_add(1);
+                let total_len = pkt.len();
+                let mut offset = 0usize;
+                while offset < total_len {
+                    let frag_len = (total_len - offset).min(DTLS_HANDSHAKE_FRAG_MAX);
+                    let rec_len = DTLS_HANDSHAKE_HEADER_LEN + frag_len;
+                    let seq = self.hs_record_seq;
+                    self.hs_record_seq = (self.hs_record_seq + 1) & 0x0000_FFFF_FFFF_FFFF;
+
+                    let mut rec = Vec::with_capacity(DTLS_RECORD_HEADER_LEN + rec_len);
+                    rec.push(DTLS_CONTENT_HANDSHAKE);
+                    rec.extend_from_slice(&DTLS_VERSION_1_2);
+                    rec.extend_from_slice(&0u16.to_be_bytes());
+                    rec.extend_from_slice(&seq.to_be_bytes()[2..8]);
+                    rec.extend_from_slice(&(rec_len as u16).to_be_bytes());
+
+                    rec.push(msg_type);
+                    rec.extend_from_slice(&(total_len as u32).to_be_bytes()[1..4]);
+                    rec.extend_from_slice(&msg_seq.to_be_bytes());
+                    rec.extend_from_slice(&(offset as u32).to_be_bytes()[1..4]);
+                    rec.extend_from_slice(&(frag_len as u32).to_be_bytes()[1..4]);
+                    rec.extend_from_slice(&pkt[offset..offset + frag_len]);
+                    out.push(rec);
+                    offset += frag_len;
+                }
+            } else if pkt.len() <= u16::MAX as usize {
+                let seq = self.app_record_seq;
+                self.app_record_seq = (self.app_record_seq + 1) & 0x0000_FFFF_FFFF_FFFF;
+                let mut rec = Vec::with_capacity(DTLS_RECORD_HEADER_LEN + pkt.len());
+                rec.push(DTLS_CONTENT_APP_DATA);
+                rec.extend_from_slice(&DTLS_VERSION_1_2);
+                rec.extend_from_slice(&1u16.to_be_bytes());
+                rec.extend_from_slice(&seq.to_be_bytes()[2..8]);
+                rec.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
+                rec.extend_from_slice(pkt);
+                out.push(rec);
+            } else {
+                out.push(pkt.to_vec());
+            }
+        }
+    }
+
+    pub struct DtlsCarrierRx {
+        hs_initialized: bool,
+        hs_msg_seq: u16,
+        hs_total_len: usize,
+        hs_received_count: usize,
+        hs_completed: bool,
+        hs_buf: [u8; DTLS_MAX_HANDSHAKE_LEN],
+        hs_mask: [u64; DTLS_MAX_HANDSHAKE_LEN / 64],
+    }
+
+    impl DtlsCarrierRx {
+        pub fn new() -> Self {
+            Self {
+                hs_initialized: false,
+                hs_msg_seq: 0,
+                hs_total_len: 0,
+                hs_received_count: 0,
+                hs_completed: false,
+                hs_buf: [0u8; DTLS_MAX_HANDSHAKE_LEN],
+                hs_mask: [0u64; DTLS_MAX_HANDSHAKE_LEN / 64],
+            }
+        }
+
+        pub fn unwrap<'a>(&'a mut self, pkt: &'a [u8]) -> Option<&'a [u8]> {
+            if pkt.len() >= 4 && pkt[0..4] == SLNP_MAGIC {
+                return Some(pkt);
+            }
+            if pkt.len() < DTLS_RECORD_HEADER_LEN || pkt[1..3] != DTLS_VERSION_1_2 {
+                return Some(pkt);
+            }
+            let rec_len = u16::from_be_bytes([pkt[11], pkt[12]]) as usize;
+            if rec_len != pkt.len() - DTLS_RECORD_HEADER_LEN {
+                return None;
+            }
+            let body = &pkt[DTLS_RECORD_HEADER_LEN..];
+            match pkt[0] {
+                DTLS_CONTENT_APP_DATA => Some(body),
+                DTLS_CONTENT_HANDSHAKE => {
+                    if body.len() < DTLS_HANDSHAKE_HEADER_LEN {
+                        return None;
+                    }
+                    let total_len =
+                        ((body[1] as usize) << 16) | ((body[2] as usize) << 8) | (body[3] as usize);
+                    let msg_seq = u16::from_be_bytes([body[4], body[5]]);
+                    let frag_offset =
+                        ((body[6] as usize) << 16) | ((body[7] as usize) << 8) | (body[8] as usize);
+                    let frag_len =
+                        ((body[9] as usize) << 16) | ((body[10] as usize) << 8) | (body[11] as usize);
+                    if total_len == 0
+                        || total_len > DTLS_MAX_HANDSHAKE_LEN
+                        || frag_len == 0
+                        || frag_offset.saturating_add(frag_len) > total_len
+                        || body.len() != DTLS_HANDSHAKE_HEADER_LEN + frag_len
+                    {
+                        return None;
+                    }
+                    if !self.hs_initialized || msg_seq != self.hs_msg_seq {
+                        if self.hs_initialized && msg_seq.wrapping_sub(self.hs_msg_seq) >= 0x8000 {
+                            return None;
+                        }
+                        self.hs_initialized = true;
+                        self.hs_msg_seq = msg_seq;
+                        self.hs_total_len = total_len;
+                        self.hs_received_count = 0;
+                        self.hs_completed = false;
+                        self.hs_mask.fill(0);
+                    } else if self.hs_completed || self.hs_total_len != total_len {
+                        return None;
+                    }
+                    let frag = &body[DTLS_HANDSHAKE_HEADER_LEN..];
+                    self.hs_buf[frag_offset..frag_offset + frag_len].copy_from_slice(frag);
+                    for idx in frag_offset..frag_offset + frag_len {
+                        let w = idx / 64;
+                        let bit = 1u64 << (idx % 64);
+                        if (self.hs_mask[w] & bit) == 0 {
+                            self.hs_mask[w] |= bit;
+                            self.hs_received_count += 1;
+                        }
+                    }
+                    if self.hs_received_count == self.hs_total_len {
+                        self.hs_completed = true;
+                        Some(&self.hs_buf[..self.hs_total_len])
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+async fn send_slnp_datagram(
+    sock: &UdpSocket,
+    carrier_tx: &mut dtls_carrier::DtlsCarrierTx,
+    scratch: &mut Vec<Vec<u8>>,
+    wire: &[u8],
+) {
+    carrier_tx.wrap_into(wire, scratch);
+    for pkt in scratch.iter() {
+        let _ = sock.send(pkt).await;
+    }
+}
+
+fn build_hello_wire(pqc: &Option<PqcClientState>, ts_us: u32) -> Vec<u8> {
+    let (flags, payload) = match pqc.as_ref() {
+        Some(st) => (MOBILE_HELLO_FLAGS, st.client_hello.as_slice()),
+        None => (MOBILE_HELLO_FLAGS & !HELLO_FLAG_PQC_HYBRID, &[][..]),
+    };
+    let hdr = SlnpHeader {
+        pkt_type: PKT_HELLO,
+        lane_id: LANE_PRIMARY,
+        flags,
+        seq: 0,
+        msg_id: 0,
+        frag_idx: 0,
+        frag_cnt: 0,
+        ts_us,
+    };
+    hdr.encode_with_payload(payload)
+}
 
 // ---------------------------------------------------------------------------
 // Wire Header & SACK Codec
@@ -1197,30 +1436,12 @@ pub async fn connect_slnp_over_udp(
         let mut pending_input_open: Option<oneshot::Sender<Result<(), ()>>> = None;
         let mut last_lane_open_at = epoch;
         let mut srtt_us: u32 = 30_000;
+        let mut carrier_tx = dtls_carrier::DtlsCarrierTx::new(dtls_carrier::is_wan_peer(peer));
+        let mut carrier_rx = dtls_carrier::DtlsCarrierRx::new();
+        let mut carrier_scratch: Vec<Vec<u8>> = Vec::with_capacity(4);
 
-        let send_hello = |sock: &Arc<UdpSocket>, pqc: &Option<PqcClientState>| {
-            let (flags, payload) = match pqc.as_ref() {
-                Some(st) => (MOBILE_HELLO_FLAGS, st.client_hello.as_slice()),
-                None => (MOBILE_HELLO_FLAGS & !HELLO_FLAG_PQC_HYBRID, &[][..]),
-            };
-            let hdr = SlnpHeader {
-                pkt_type: PKT_HELLO,
-                lane_id: LANE_PRIMARY,
-                flags,
-                seq: 0,
-                msg_id: 0,
-                frag_idx: 0,
-                frag_cnt: 0,
-                ts_us: now_us(epoch),
-            };
-            let wire = hdr.encode_with_payload(payload);
-            let s = Arc::clone(sock);
-            tokio::spawn(async move {
-                let _ = s.send(&wire).await;
-            });
-        };
-
-        send_hello(&sock_engine, &pqc_client);
+        let hello_wire = build_hello_wire(&pqc_client, now_us(epoch));
+        send_slnp_datagram(&sock_engine, &mut carrier_tx, &mut carrier_scratch, &hello_wire).await;
         let mut last_hello_at = Instant::now();
         let mut last_ping_at = epoch;
 
@@ -1255,7 +1476,13 @@ pub async fn connect_slnp_over_udp(
                             frag_cnt: 0,
                             ts_us: now_us(epoch),
                         };
-                        let _ = sock_engine.send(&open_hdr.encode_with_payload(&[])).await;
+                        send_slnp_datagram(
+                            &sock_engine,
+                            &mut carrier_tx,
+                            &mut carrier_scratch,
+                            &open_hdr.encode_with_payload(&[]),
+                        )
+                        .await;
                         if peer_input_open {
                             let _ = reply.send(Ok(()));
                         } else {
@@ -1279,7 +1506,13 @@ pub async fn connect_slnp_over_udp(
                             input_tx.next_seq = input_tx.next_seq.wrapping_add(1);
                             hdr.ts_us = now_us(epoch);
                             let wire = hdr.encode_with_payload(&pay);
-                            let _ = sock_engine.send(&wire).await;
+                            send_slnp_datagram(
+                                &sock_engine,
+                                &mut carrier_tx,
+                                &mut carrier_scratch,
+                                &wire,
+                            )
+                            .await;
                             input_tx.inflight.insert(
                                 hdr.seq,
                                 InflightPkt {
@@ -1309,7 +1542,13 @@ pub async fn connect_slnp_over_udp(
                         primary_tx.next_seq = primary_tx.next_seq.wrapping_add(1);
                         hdr.ts_us = now_us(epoch);
                         let wire = hdr.encode_with_payload(&pay);
-                        let _ = sock_engine.send(&wire).await;
+                        send_slnp_datagram(
+                            &sock_engine,
+                            &mut carrier_tx,
+                            &mut carrier_scratch,
+                            &wire,
+                        )
+                        .await;
                         primary_tx.inflight.insert(
                             hdr.seq,
                             InflightPkt {
@@ -1328,7 +1567,9 @@ pub async fn connect_slnp_over_udp(
                         Ok(_) => continue,
                         Err(_) => break,
                     };
-                    let raw = &udp_buf[..n];
+                    let Some(raw) = carrier_rx.unwrap(&udp_buf[..n]) else {
+                        continue;
+                    };
                     let Some((hdr, payload)) = SlnpHeader::decode(raw) else {
                         continue;
                     };
@@ -1386,7 +1627,13 @@ pub async fn connect_slnp_over_udp(
                                 frag_cnt: 0,
                                 ts_us: hdr.ts_us,
                             };
-                            let _ = sock_engine.send(&ack.encode_with_payload(&[])).await;
+                            send_slnp_datagram(
+                                &sock_engine,
+                                &mut carrier_tx,
+                                &mut carrier_scratch,
+                                &ack.encode_with_payload(&[]),
+                            )
+                            .await;
                         }
                         PKT_LANE_OPEN_ACK => {
                             if hdr.lane_id == LANE_INPUT {
@@ -1407,7 +1654,13 @@ pub async fn connect_slnp_over_udp(
                                 frag_cnt: 0,
                                 ts_us: hdr.ts_us,
                             };
-                            let _ = sock_engine.send(&pong.encode_with_payload(&[])).await;
+                            send_slnp_datagram(
+                                &sock_engine,
+                                &mut carrier_tx,
+                                &mut carrier_scratch,
+                                &pong.encode_with_payload(&[]),
+                            )
+                            .await;
                         }
                         PKT_PONG => {
                             let rtt_us = now_us(epoch).wrapping_sub(hdr.ts_us);
@@ -1427,9 +1680,13 @@ pub async fn connect_slnp_over_udp(
                                     frag_cnt: 0,
                                     ts_us: hdr.ts_us,
                                 };
-                                let _ = sock_engine
-                                    .send(&resp.encode_with_payload(&payload[..PATH_CHALLENGE_MIN_LEN]))
-                                    .await;
+                                send_slnp_datagram(
+                                    &sock_engine,
+                                    &mut carrier_tx,
+                                    &mut carrier_scratch,
+                                    &resp.encode_with_payload(&payload[..PATH_CHALLENGE_MIN_LEN]),
+                                )
+                                .await;
                             }
                         }
                         PKT_NACK => {
@@ -1443,7 +1700,13 @@ pub async fn connect_slnp_over_udp(
                                 let seq = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                                 if let Some(pkt) = tx_lane.inflight.get_mut(&seq) {
                                     if now.duration_since(pkt.sent_at) >= cooldown {
-                                        let _ = sock_engine.send(&pkt.wire).await;
+                                        send_slnp_datagram(
+                                            &sock_engine,
+                                            &mut carrier_tx,
+                                            &mut carrier_scratch,
+                                            &pkt.wire,
+                                        )
+                                        .await;
                                         pkt.sent_at = now;
                                         pkt.retrans_count = pkt.retrans_count.saturating_add(1);
                                         pkt.sack_skip_count = 0;
@@ -1512,7 +1775,13 @@ pub async fn connect_slnp_over_udp(
                                 } else {
                                     ack_hdr.encode_with_payload(&sack.encode_legacy())
                                 };
-                                let _ = sock_engine.send(&ack_wire).await;
+                                send_slnp_datagram(
+                                    &sock_engine,
+                                    &mut carrier_tx,
+                                    &mut carrier_scratch,
+                                    &ack_wire,
+                                )
+                                .await;
                                 rx_lane.unacked_pkts = 0;
                                 rx_lane.last_ack_at = now;
                             }
@@ -1567,7 +1836,13 @@ pub async fn connect_slnp_over_udp(
                                         } else {
                                             ack_hdr.encode_with_payload(&sack.encode_legacy())
                                         };
-                                        let _ = sock_engine.send(&ack_wire).await;
+                                        send_slnp_datagram(
+                                            &sock_engine,
+                                            &mut carrier_tx,
+                                            &mut carrier_scratch,
+                                            &ack_wire,
+                                        )
+                                        .await;
                                         primary_rx.unacked_pkts = 0;
                                         primary_rx.last_ack_at = now;
                                         for (msg_id, flags, msg) in delivered {
@@ -1599,7 +1874,14 @@ pub async fn connect_slnp_over_udp(
                     let now = Instant::now();
                     if !handshake_done {
                         if now.duration_since(last_hello_at) >= Duration::from_millis(50) {
-                            send_hello(&sock_engine, &pqc_client);
+                            let hello_wire = build_hello_wire(&pqc_client, now_us(epoch));
+                            send_slnp_datagram(
+                                &sock_engine,
+                                &mut carrier_tx,
+                                &mut carrier_scratch,
+                                &hello_wire,
+                            )
+                            .await;
                             last_hello_at = now;
                         }
                         continue;
@@ -1618,7 +1900,13 @@ pub async fn connect_slnp_over_udp(
                             frag_cnt: 0,
                             ts_us: now_us(epoch),
                         };
-                        let _ = sock_engine.send(&open_hdr.encode_with_payload(&[])).await;
+                        send_slnp_datagram(
+                            &sock_engine,
+                            &mut carrier_tx,
+                            &mut carrier_scratch,
+                            &open_hdr.encode_with_payload(&[]),
+                        )
+                        .await;
                         last_lane_open_at = now;
                     }
 
@@ -1634,7 +1922,13 @@ pub async fn connect_slnp_over_udp(
                             frag_cnt: 0,
                             ts_us: now_us(epoch),
                         };
-                        let _ = sock_engine.send(&ping.encode_with_payload(&[])).await;
+                        send_slnp_datagram(
+                            &sock_engine,
+                            &mut carrier_tx,
+                            &mut carrier_scratch,
+                            &ping.encode_with_payload(&[]),
+                        )
+                        .await;
                         last_ping_at = now;
                     }
 
@@ -1656,7 +1950,13 @@ pub async fn connect_slnp_over_udp(
                             frag_cnt: 0,
                             ts_us: now_us(epoch),
                         };
-                        let _ = sock_engine.send(&nack_hdr.encode_with_payload(&pay)).await;
+                        send_slnp_datagram(
+                            &sock_engine,
+                            &mut carrier_tx,
+                            &mut carrier_scratch,
+                            &nack_hdr.encode_with_payload(&pay),
+                        )
+                        .await;
                     }
 
                     // Flush delayed ACKs (4ms on primary, 2ms on input).
@@ -1682,16 +1982,23 @@ pub async fn connect_slnp_over_udp(
                             } else {
                                 ack_hdr.encode_with_payload(&sack.encode_legacy())
                             };
-                            let _ = sock_engine.send(&wire).await;
+                            send_slnp_datagram(
+                                &sock_engine,
+                                &mut carrier_tx,
+                                &mut carrier_scratch,
+                                &wire,
+                            )
+                            .await;
                             rx_lane.unacked_pkts = 0;
                             rx_lane.last_ack_at = now;
                         }
                     }
 
                     // Selective SACK fast-retransmit + RTO for outbound frames.
+                    // LANE_INPUT uses skip threshold 2 (matching solunar-pulse 2.0.1); LANE_PRIMARY uses 3.
                     let rto = Duration::from_micros((srtt_us.saturating_mul(3)).clamp(40_000, 300_000) as u64);
                     let fast_age = Duration::from_micros(srtt_us.max(20_000) as u64);
-                    for tx_lane in [&mut input_tx, &mut primary_tx] {
+                    for (skip_thresh, tx_lane) in [(2u8, &mut input_tx), (3u8, &mut primary_tx)] {
                         let mut budget = 6usize;
                         for pkt in tx_lane.inflight.values_mut() {
                             if budget == 0 {
@@ -1700,8 +2007,14 @@ pub async fn connect_slnp_over_udp(
                             let age = now.duration_since(pkt.sent_at);
                             let backoff = (rto * (1u32 << pkt.retrans_count.min(2)))
                                 .min(Duration::from_millis(600));
-                            if (pkt.sack_skip_count >= 3 && age >= fast_age) || age >= backoff {
-                                let _ = sock_engine.send(&pkt.wire).await;
+                            if (pkt.sack_skip_count >= skip_thresh && age >= fast_age) || age >= backoff {
+                                send_slnp_datagram(
+                                    &sock_engine,
+                                    &mut carrier_tx,
+                                    &mut carrier_scratch,
+                                    &pkt.wire,
+                                )
+                                .await;
                                 pkt.sent_at = now;
                                 pkt.retrans_count = pkt.retrans_count.saturating_add(1);
                                 pkt.sack_skip_count = 0;
@@ -1913,5 +2226,57 @@ mod tests {
         assert_eq!(out.0, 0);
         assert_eq!(out.2, b"hello world");
         assert_eq!(rx.build_sack(true).ack_seq, 2);
+    }
+
+    #[test]
+    fn dtls_carrier_wan_handshake_fragmentation_and_appdata_roundtrip() {
+        use dtls_carrier::{is_wan_peer, DtlsCarrierRx, DtlsCarrierTx};
+
+        assert!(is_wan_peer("203.0.113.10:50000".parse().unwrap()));
+        assert!(!is_wan_peer("192.168.1.10:50000".parse().unwrap()));
+        assert!(!is_wan_peer("127.0.0.1:50000".parse().unwrap()));
+        assert!(!is_wan_peer("[fe80::1]:50000".parse().unwrap()));
+        assert!(is_wan_peer("[2606:4700:4700::1111]:50000".parse().unwrap()));
+
+        // 1241B FIPS 203 PKT_HELLO -> 3 DTLS Handshake fragments (625, 625, 66)
+        let pqc = PqcClientState::new().unwrap();
+        let hello_wire = build_hello_wire(&Some(pqc), 42);
+        assert_eq!(hello_wire.len(), SLNP_HEADER_LEN + PQC_CLIENT_HELLO_LEN);
+
+        let mut tx = DtlsCarrierTx::new(true);
+        let mut rx = DtlsCarrierRx::new();
+        let mut frags = Vec::new();
+        tx.wrap_into(&hello_wire, &mut frags);
+        assert_eq!(frags.len(), 3);
+        assert_eq!(frags[0].len(), 625);
+        assert_eq!(frags[1].len(), 625);
+        assert_eq!(frags[2].len(), 66);
+
+        // Out-of-order reassembly: frag 2, frag 0, then frag 1
+        assert!(rx.unwrap(&frags[2]).is_none());
+        assert!(rx.unwrap(&frags[0]).is_none());
+        assert_eq!(rx.unwrap(&frags[1]).unwrap(), hello_wire.as_slice());
+        // Duplicate fragment after completion is ignored
+        assert!(rx.unwrap(&frags[1]).is_none());
+
+        // AppData roundtrip for PKT_DATA
+        let data_wire = SlnpHeader {
+            pkt_type: PKT_DATA,
+            lane_id: LANE_PRIMARY,
+            flags: DATA_FLAG_EXPLICIT_NONCE,
+            seq: 1,
+            msg_id: 0,
+            frag_idx: 0,
+            frag_cnt: 1,
+            ts_us: 99,
+        }
+        .encode_with_payload(b"video-frame");
+        tx.wrap_into(&data_wire, &mut frags);
+        assert_eq!(frags.len(), 1);
+        assert_eq!(frags[0][0], dtls_carrier::DTLS_CONTENT_APP_DATA);
+        assert_eq!(rx.unwrap(&frags[0]).unwrap(), data_wire.as_slice());
+
+        // Raw SLNP zero-copy passthrough (LAN / legacy 1.0.0 peer)
+        assert_eq!(rx.unwrap(&data_wire).unwrap(), data_wire.as_slice());
     }
 }

@@ -6,7 +6,7 @@
 
 **Ultra-low-latency, hardware-accelerated Android remote desktop client for SolunarDesk.**
 
-`v1.0.0` · `Android 12+ (API 31)` · `Flutter + Rust` · `MPL-2.0`
+`v1.0.1` · `Android 12+ (API 31)` · `Flutter + Rust` · `MPL-2.0`
 
 [SolunarDesk Desktop](https://chuakhunngan.github.io/SolunarDesk/) · [Features](#features) · [Download & Installation](#download--installation) · [Architecture](#architecture) · [Build from Source](#build-from-source) · [License](#license)
 
@@ -55,9 +55,9 @@ Pre-built signed APKs are available on the **Releases** page of this repository:
 
 | Package | Target Devices |
 | :--- | :--- |
-| `SolunarDesk-mobile-v1.0.0-android-arm64-v8a.apk` | Most modern Android phones & tablets (**recommended**) |
-| `SolunarDesk-mobile-v1.0.0-android-x86_64.apk` | x86_64 tablets, Chromebooks, and emulators |
-| `SolunarDesk-mobile-v1.0.0-android-universal.apk` | Universal build (`arm64-v8a` + `x86_64`) |
+| `SolunarDesk-mobile-v1.0.1-android-arm64-v8a.apk` | Most modern Android phones & tablets (**recommended**) |
+| `SolunarDesk-mobile-v1.0.1-android-x86_64.apk` | x86_64 tablets, Chromebooks, and emulators |
+| `SolunarDesk-mobile-v1.0.1-android-universal.apk` | Universal build (`arm64-v8a` + `x86_64`) |
 | `SHA256SUMS.txt` | SHA-256 checksums for verifying downloads |
 
 ### Requirements

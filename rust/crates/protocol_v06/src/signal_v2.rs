@@ -68,11 +68,13 @@ const REPLY_KEM_MAGIC: [u8; 4] = *b"SRPY";
 const REPLY_KEM_BLOB_LEN: usize = 32 + 32 + 64;
 const V2_REPLY_PLAIN_MAGIC: [u8; 4] = *b"SVR2";
 
-const V2_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-const V2_REPLY_TIMEOUT: Duration = Duration::from_secs(8);
+const V2_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const V2_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const V2_DIRECT_TCP_TIMEOUT: Duration = Duration::from_millis(2400);
-const V2_SLNP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+const V2_SLNP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const DIRECT_TCP_HEADSTART_DELAY: Duration = Duration::from_millis(250);
+const WAN_DIRECT_WITH_RELAY_BUDGET: Duration = Duration::from_secs(4);
+const SIGNAL_REQ_TTL_MS: u32 = 15_000;
 const V2_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Returns true for Clash/Mihomo/Surge TUN Fake-IP space (`198.18.0.0/15`).
@@ -1435,7 +1437,7 @@ pub async fn try_establish_signal_v2(
         from_id: viewer_id.clone(),
         msg_id,
         ts_ms: msg_id,
-        ttl_ms: 5_000,
+        ttl_ms: SIGNAL_REQ_TTL_MS,
         suite_id,
         sig_alg: SIG_ALG_ED25519,
         kem_blob,
@@ -1458,6 +1460,10 @@ pub async fn try_establish_signal_v2(
         (None, None) => unreachable!(),
     };
 
+    let relay_ticket = payload
+        .ticket
+        .filter(|t| !t.endpoint.trim().is_empty() && !t.token.is_empty());
+
     if !force_relay {
         let udp_candidates = extract_udp_candidates(&payload.direct_endpoints);
         let tcp_candidates = extract_tcp_candidates(&payload.direct_endpoints);
@@ -1465,55 +1471,91 @@ pub async fn try_establish_signal_v2(
         let has_udp = prepared_udp.is_some() && !udp_candidates.is_empty();
         let has_tcp = !tcp_candidates.is_empty();
 
-        match (prepared_udp, has_udp, has_tcp) {
-            (Some(prep), true, true) => {
-                let udp_fut = try_udp_slnp_direct(prep, udp_candidates, host_sign_pk);
-                let tcp_fut = async move {
-                    tokio::time::sleep(DIRECT_TCP_HEADSTART_DELAY).await;
-                    race_direct_tcp(&tcp_candidates).await.map(|stream| {
-                        EstablishedTransport {
-                            stream,
-                            transport: TransportKind::DirectTcp,
-                            signed_id_pk: Vec::new(),
-                            peer_ed25519_pk: Some(host_sign_pk),
-                            kcp_guard: None,
-                            kcp_sibling: None,
-                            slnp_guard: None,
-                            slnp_input: None,
-                        }
-                    })
-                };
-                tokio::pin!(udp_fut);
-                tokio::pin!(tcp_fut);
-                let mut udp_done = false;
-                let mut tcp_done = false;
-                while !udp_done || !tcp_done {
-                    tokio::select! {
-                        res = &mut udp_fut, if !udp_done => {
-                            udp_done = true;
-                            if let Some(est) = res {
-                                return Ok(Some(est));
+        if has_udp || has_tcp {
+            let direct_fut = async move {
+                match (prepared_udp, has_udp, has_tcp) {
+                    (Some(prep), true, true) => {
+                        let udp_fut = try_udp_slnp_direct(prep, udp_candidates, host_sign_pk);
+                        let tcp_fut = async move {
+                            tokio::time::sleep(DIRECT_TCP_HEADSTART_DELAY).await;
+                            race_direct_tcp(&tcp_candidates).await.map(|stream| {
+                                EstablishedTransport {
+                                    stream,
+                                    transport: TransportKind::DirectTcp,
+                                    signed_id_pk: Vec::new(),
+                                    peer_ed25519_pk: Some(host_sign_pk),
+                                    kcp_guard: None,
+                                    kcp_sibling: None,
+                                    slnp_guard: None,
+                                    slnp_input: None,
+                                }
+                            })
+                        };
+                        tokio::pin!(udp_fut);
+                        tokio::pin!(tcp_fut);
+                        let mut udp_done = false;
+                        let mut tcp_done = false;
+                        while !udp_done || !tcp_done {
+                            tokio::select! {
+                                res = &mut udp_fut, if !udp_done => {
+                                    udp_done = true;
+                                    if let Some(est) = res {
+                                        return Some(est);
+                                    }
+                                }
+                                res = &mut tcp_fut, if !tcp_done => {
+                                    tcp_done = true;
+                                    if let Some(est) = res {
+                                        return Some(est);
+                                    }
+                                }
                             }
                         }
-                        res = &mut tcp_fut, if !tcp_done => {
-                            tcp_done = true;
-                            if let Some(est) = res {
-                                return Ok(Some(est));
-                            }
-                        }
+                        None
                     }
+                    (Some(prep), true, false) => {
+                        try_udp_slnp_direct(prep, udp_candidates, host_sign_pk).await
+                    }
+                    (_, false, true) => {
+                        race_direct_tcp(&tcp_candidates).await.map(|stream| {
+                            EstablishedTransport {
+                                stream,
+                                transport: TransportKind::DirectTcp,
+                                signed_id_pk: Vec::new(),
+                                peer_ed25519_pk: Some(host_sign_pk),
+                                kcp_guard: None,
+                                kcp_sibling: None,
+                                slnp_guard: None,
+                                slnp_input: None,
+                            }
+                        })
+                    }
+                    _ => None,
                 }
-            }
-            (Some(prep), true, false) => {
-                if let Some(est) = try_udp_slnp_direct(prep, udp_candidates, host_sign_pk).await {
-                    return Ok(Some(est));
-                }
-            }
-            (_, false, true) => {
-                if let Some(stream) = race_direct_tcp(&tcp_candidates).await {
+            };
+
+            if let Some(ticket) = relay_ticket {
+                // Make-Before-Abort Relay race (Desktop 1.0.1 parity): direct UDP/SLNP and
+                // direct TCP get a 4s head-start; if still connecting at t=4s, dial BYOR
+                // Relay v2 in parallel without aborting in-flight direct P2P.
+                let mut direct_fut = Box::pin(direct_fut);
+                let budget = tokio::time::sleep(WAN_DIRECT_WITH_RELAY_BUDGET);
+                tokio::pin!(budget);
+                let direct_done_before_budget = tokio::select! {
+                    res = &mut direct_fut => {
+                        if let Some(est) = res {
+                            return Ok(Some(est));
+                        }
+                        true
+                    }
+                    _ = &mut budget => false,
+                };
+
+                if direct_done_before_budget {
+                    let stream = connect_byor_relay_v2(peer_id, &ticket).await?;
                     return Ok(Some(EstablishedTransport {
                         stream,
-                        transport: TransportKind::DirectTcp,
+                        transport: TransportKind::Relay,
                         signed_id_pk: Vec::new(),
                         peer_ed25519_pk: Some(host_sign_pk),
                         kcp_guard: None,
@@ -1522,15 +1564,60 @@ pub async fn try_establish_signal_v2(
                         slnp_input: None,
                     }));
                 }
-            }
-            _ => {}
-        }
-    }
 
-    if let Some(ticket) = payload
-        .ticket
-        .filter(|t| !t.endpoint.trim().is_empty() && !t.token.is_empty())
-    {
+                let relay_fut = connect_byor_relay_v2(peer_id, &ticket);
+                tokio::pin!(relay_fut);
+                let mut direct_done = false;
+                let mut relay_done = false;
+                let mut relay_err: Option<SignalError> = None;
+                while !direct_done || !relay_done {
+                    tokio::select! {
+                        res = &mut direct_fut, if !direct_done => {
+                            direct_done = true;
+                            if let Some(est) = res {
+                                return Ok(Some(est));
+                            }
+                        }
+                        res = &mut relay_fut, if !relay_done => {
+                            relay_done = true;
+                            match res {
+                                Ok(stream) => {
+                                    return Ok(Some(EstablishedTransport {
+                                        stream,
+                                        transport: TransportKind::Relay,
+                                        signed_id_pk: Vec::new(),
+                                        peer_ed25519_pk: Some(host_sign_pk),
+                                        kcp_guard: None,
+                                        kcp_sibling: None,
+                                        slnp_guard: None,
+                                        slnp_input: None,
+                                    }));
+                                }
+                                Err(e) => relay_err = Some(e),
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = relay_err {
+                    return Err(e);
+                }
+            } else if let Some(est) = direct_fut.await {
+                return Ok(Some(est));
+            }
+        } else if let Some(ticket) = relay_ticket {
+            let stream = connect_byor_relay_v2(peer_id, &ticket).await?;
+            return Ok(Some(EstablishedTransport {
+                stream,
+                transport: TransportKind::Relay,
+                signed_id_pk: Vec::new(),
+                peer_ed25519_pk: Some(host_sign_pk),
+                kcp_guard: None,
+                kcp_sibling: None,
+                slnp_guard: None,
+                slnp_input: None,
+            }));
+        }
+    } else if let Some(ticket) = relay_ticket {
         let stream = connect_byor_relay_v2(peer_id, &ticket).await?;
         return Ok(Some(EstablishedTransport {
             stream,

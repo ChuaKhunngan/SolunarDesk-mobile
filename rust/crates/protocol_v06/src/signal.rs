@@ -366,7 +366,7 @@ pub async fn establish_transport(cfg: &ProtocolConfig) -> Result<EstablishedTran
     };
     let local_punch_addr = sig_sock.local_addr();
 
-    let punch_req = encode_punch_hole_request(&cfg.target, &cfg.signal_key, "1.0.0", cfg.force_relay);
+    let punch_req = encode_punch_hole_request(&cfg.target, &cfg.signal_key, "1.0.1", cfg.force_relay);
 
     for attempt in 1..=3 {
         sig_sock.send_frame(&punch_req).await?;
